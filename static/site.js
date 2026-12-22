@@ -11,7 +11,7 @@ function iniciarSite(D, api, BASE) {
   let ini = null, fim = null, ref = d(D.hoje); ref.setDate(1);
 
   $$('[data-c]').forEach(e => e.textContent = C[e.dataset.c]);
-  const max = parseInt(C.max_hospedes) || 6;
+  const max = parseInt(C.max_hospedes) || 7;
   $('#cap').textContent = 'Até ' + max;
   $('#p-hospedes').innerHTML = Array.from({length: max}, (_, i) => `<option value="${i + 1}"${i == 1 ? ' selected' : ''}>${i + 1} ${i ? 'pessoas' : 'pessoa'}</option>`).join('');
 

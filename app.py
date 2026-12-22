@@ -237,7 +237,7 @@ PADRAO = {
     "site_texto": "Sobrado inteiro só para você, com duas suítes, rede na varanda e palmeiras na frente. "
                   "No Centro de Bertioga, a poucos passos da praia.",
     "whatsapp": "",
-    "max_hospedes": "6",
+    "max_hospedes": "7",
     "min_noites": "2",
     "hora_entrada": "14:00",
     "hora_saida": "11:00",
@@ -379,6 +379,10 @@ def iniciar():
         Setting.put("contract_template", modelo_padrao())
     if Setting.get("wa_message_template") is None:
         Setting.put("wa_message_template", MSG_PADRAO)
+    if not Setting.get("capacidade_7"):  # corrige uma vez o número inicial, se já estava salvo no painel
+        if Setting.get("max_hospedes") == "6":
+            Setting.put("max_hospedes", "7")
+        Setting.put("capacidade_7", "1")
     for k in ("ical_token", "secret_key"):
         if not Setting.get(k):
             Setting.put(k, secrets.token_urlsafe(32 if k == "secret_key" else 18))
@@ -765,7 +769,7 @@ def api_pedido():
         raise Erro("Preencha seu nome e um telefone com DDD.")
     if ci < hoje() or co <= ci or (co - ci).days > 90 or ci > hoje() + timedelta(730):
         raise Erro("Escolha datas válidas, de até 90 noites.")
-    if not 1 <= pessoas <= int(num(c["max_hospedes"], 6)):
+    if not 1 <= pessoas <= int(num(c["max_hospedes"], 7)):
         raise Erro(f"A casa recebe até {c['max_hospedes']} pessoas.")
     q = orcamento(ci, co)
     if q["noites"] < q["minimo"]:
