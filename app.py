@@ -144,6 +144,8 @@ class Guest(db.Model):
     address = C(Str(255))
     companions = C(Txt)
     created_at = C(DtT, default=agora)
+    no_promo = C(db.Boolean)   # pediu para não receber divulgação
+    promo_at = C(DtT)          # última divulgação enviada
     bookings = db.relationship("Booking", backref="guest", lazy=True, cascade="all, delete-orphan")
 
 
@@ -269,6 +271,17 @@ PADRAO = {
                     "Com menos de 15 dias, o sinal ficará retido, salvo se as datas forem alugadas novamente.",
     "caucao": "Não é exigida caução nesta locação.",
 }
+PROMO_PADRAO = """Oi, {nome}! Tudo bem? 🌴
+
+Aqui é da {casa}, em Bertioga. Foi muito bom ter você com a gente, e lembrei de você para a próxima praia!
+
+A casa está com estas datas livres:
+{datas_livres}
+
+Você vê as fotos e escolhe os dias por aqui:
+{link}
+
+Qualquer dúvida, é só me responder. E se preferir não receber estes avisos, me fala que eu tiro você da lista. 😊"""
 INTERNAS = {"contract_template", "wa_message_template", "assinatura_locador", "ical_token", "secret_key"}
 MSG_PADRAO = "Olá {nome}! Sua reserva de {check_in} a {check_out} está {status}. Valor: {valor}. Acompanhe por aqui: {link}"
 
@@ -937,7 +950,7 @@ def estado():
             "pessoas": b.people, "mensagem": b.message or "", "ativa": ativa(b), "assinada": iso(b.signed_at) if b.signature else None,
             "link": f"{raiz}/reserva/{b.token}", "criada": iso(b.created_at)} for b in Booking.query.order_by(Booking.check_in)],
         "hospedes": [{"id": g.id, "nome": g.name, "telefone": g.phone or "", "email": g.email or "", "cpf": g.cpf or "", "rg": g.rg or "",
-                      "endereco": g.address or "", "acompanhantes": g.companions or "", "obs": g.note or ""} for g in Guest.query.order_by(Guest.name)],
+                      "endereco": g.address or "", "acompanhantes": g.companions or "", "obs": g.note or "", "semPromo": bool(g.no_promo), "promoEm": iso(g.promo_at)} for g in Guest.query.order_by(Guest.name)],
         "pagamentos": [{"id": p.id, "reserva": p.booking_id, "vence": iso(p.due_date), "valor": p.amount, "pago": p.status == "pago",
                         "pagoEm": iso(p.paid_date), "nota": p.note or ""} for p in Payment.query.order_by(Payment.due_date)],
         "bloqueios": [{"id": x.id, "inicio": iso(x.start), "fim": iso(x.end), "nota": x.note or ""} for x in Block.query.order_by(Block.start)],
@@ -947,7 +960,7 @@ def estado():
         "externos": [{"id": e.id, "calendario": e.feed_id, "inicio": iso(e.start), "fim": iso(e.end), "texto": e.summary or ""} for e in FeedEvent.query.order_by(FeedEvent.start)],
         "fotos": [{"id": p.id, "url": foto_url(p), "legenda": p.caption or "", "visivel": bool(p.visible), "ordem": p.position} for p in Photo.query.order_by(Photo.position, Photo.id)],
         "config": cfg(), "contrato": Setting.get("contract_template"), "contratoPadrao": modelo_padrao(),
-        "mensagem": Setting.get("wa_message_template"), "assinaturaLocador": bool(Setting.get("assinatura_locador")),
+        "mensagem": Setting.get("wa_message_template"), "promoPadrao": PROMO_PADRAO, "promo": Setting.get("promo_message") or PROMO_PADRAO, "site": raiz + "/", "assinaturaLocador": bool(Setting.get("assinatura_locador")),
     }
 
 
@@ -1020,6 +1033,12 @@ def api_salvar(col):
         novo = achar(Guest, d)
         novo.name, novo.phone, novo.email, novo.cpf = s_(d, "nome", 120), s_(d, "telefone", 50), s_(d, "email", 120), s_(d, "cpf", 20)
         novo.rg, novo.address, novo.companions, novo.note = s_(d, "rg", 30), s_(d, "endereco", 255), s_(d, "acompanhantes", 1500), s_(d, "obs", 2000)
+    elif col == "divulgacao":
+        novo = db.get_or_404(Guest, int(num(d.get("id"))))
+        if "enviado" in d:
+            novo.promo_at = agora() if d["enviado"] else None
+        if "semPromo" in d:
+            novo.no_promo = bool(d["semPromo"])
     elif col == "pagamentos":
         if num(d.get("valor")) <= 0:
             raise Erro("Informe o valor da parcela.")
@@ -1065,6 +1084,8 @@ def api_salvar(col):
             Setting.put("contract_template", s_(d, "contrato", 60000))
         if s_(d, "mensagem", 3000):
             Setting.put("wa_message_template", s_(d, "mensagem", 3000))
+        if s_(d, "promo", 3000):
+            Setting.put("promo_message", s_(d, "promo", 3000))
     else:
         abort(404)
     db.session.commit()

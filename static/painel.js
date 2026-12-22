@@ -10,8 +10,9 @@ function iniciarPainel(api, op = {}) {
   const hora = s => new Date(s + 'Z').toLocaleString('pt-BR', {dateStyle: 'short', timeStyle: 'short'});
   const ORIG = {site: 'Site', direto: 'Direto'};
   const I = {inicio: 'M3 11l9-8 9 8v10h-6v-6H9v6H3z', calendario: 'M4 5h16v16H4zM4 10h16M8 3v4M16 3v4', reservas: 'M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2zM9 8h6M9 12h6', hospedes: 'M9 11a4 4 0 100-8 4 4 0 000 8zM2 21c0-4 3-7 7-7s7 3 7 7M17 4a4 4 0 010 7M22 21c0-3-2-6-4-6', financeiro: 'M3 6h18v12H3zM12 15a3 3 0 100-6 3 3 0 000 6M6 9v0M18 15v0', precos: 'M3 3h8l10 10-8 8L3 11zM7.5 7.5v0', contrato: 'M6 3h9l4 4v14H6zM9 11h7M9 15h7', canais: 'M4 12a8 8 0 0114-5l2 2M20 12a8 8 0 01-14 5l-2-2M20 4v5h-5M4 20v-5h5', site: 'M3 5h18v14H3zM3 9h18M7 7v0', ajustes: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 9a2 2 0 100-4 2 2 0 000 4zM8 19a2 2 0 100-4 2 2 0 000 4', mais: 'M5 12v0M12 12v0M19 12v0'};
+  I.divulgar = 'M3 10v4h4l9 5V5l-9 5zM19 9a4 4 0 010 6M8 14l1 6h3l-1-5';
   const ic = k => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${I[k]}"/></svg>`;
-  const MENU = [['inicio', 'Início'], ['calendario', 'Calendário'], ['reservas', 'Reservas'], ['hospedes', 'Hóspedes'], ['financeiro', 'Financeiro'], ['precos', 'Preços'], ['contrato', 'Contrato'], ['canais', 'Airbnb e outros'], ['site', 'Site e fotos'], ['ajustes', 'Ajustes']];
+  const MENU = [['inicio', 'Início'], ['calendario', 'Calendário'], ['reservas', 'Reservas'], ['hospedes', 'Hóspedes'], ['divulgar', 'Divulgar'], ['financeiro', 'Financeiro'], ['precos', 'Preços'], ['contrato', 'Contrato'], ['canais', 'Airbnb e outros'], ['site', 'Site e fotos'], ['ajustes', 'Ajustes']];
   let S, tela = 'inicio', mesRef, busca = '', filtro = 'proximas';
 
   const H = id => S.hospedes.find(h => h.id == id) || {nome: '?'}, B = id => S.reservas.find(b => b.id == id);
@@ -20,7 +21,7 @@ function iniciarPainel(api, op = {}) {
   const situ = b => b.status == 'pendente' && !b.ativa ? 'expirada' : b.status;
   const tag = t => `<span class="tag t-${t}">${{confirmada: 'Confirmada', pendente: 'Pendente', cancelada: 'Cancelada', expirada: 'Prazo vencido', pago: 'Pago', atrasado: 'Atrasado'}[t]}</span>`;
   const copiar = async t => { try { await navigator.clipboard.writeText(t); aviso('Copiado'); } catch { aviso('Segure o texto para copiar'); } };
-  const wa = (tel, txt) => { const n = (tel || '').replace(/\D/g, ''); return `https://wa.me/${n.length > 11 || (tel || '').trim()[0] == '+' ? n : '55' + n}?text=${encodeURIComponent(txt)}`; };
+  const wa = (tel, txt) => { const n = (tel || '').replace(/\D/g, '').replace(/^0+/, ''); return `https://wa.me/${n.length > 11 || (tel || '').trim()[0] == '+' ? n : '55' + n}?text=${encodeURIComponent(txt)}`; };
   const msg = b => S.mensagem.replace(/\{(\w+)\}/g, (m, k) => ({nome: H(b.hospede).nome.split(' ')[0], telefone: H(b.hospede).telefone, check_in: br(b.entrada), check_out: br(b.saida), status: b.status, valor: R$(b.valor), link: b.link})[k] ?? m);
 
   // tudo que ocupa a casa, com o dia da saída livre
@@ -33,7 +34,49 @@ function iniciarPainel(api, op = {}) {
   const cabe = (t, bts = '') => `<div class="cabe"><h1>${t}</h1><div class="bts">${bts}</div></div>`;
   const novaR = '<button class="bt cheio" data-nova>Nova reserva</button>';
 
+  /* divulgação */
+  let promo = null, sel = null, publico = 'clientes', fila = [], pos = 0;
+  const MODELOS = {
+    convite: ['Casa disponível', () => S.promoPadrao || S.promo],
+    feriado: ['Feriado', () => 'Oi, {nome}! Tudo bem? ☀️\n\nO próximo feriado está chegando e lembrei de você. Que tal voltar para a {casa}, em Bertioga?\n\nEstas datas estão livres:\n{datas_livres}\n\nPara garantir a sua, é só escolher os dias aqui:\n{link}\n\nSe preferir não receber estes avisos, me fala. Um abraço!'],
+    curta: ['Bem curta', () => 'Oi, {nome}! A {casa} está com datas livres. 🌊\n\n{datas_livres}\n\nEscolha a sua: {link}\n\nSe não quiser mais avisos, me fala, tá?']
+  };
+  function livres() {
+    const f = faixas().map(x => [x.a, x.z]).sort(), fim = mais(S.hoje, 90), min = parseInt(S.config.min_noites) || 1, o = []; let c = S.hoje;
+    const dm = s => s.slice(8) + '/' + s.slice(5, 7);
+    for (const [a, z] of f) { if (a >= fim) break; if (a > c && noites(c, a) >= min) o.push(`• ${dm(c)} a ${dm(a)}`); if (z > c) c = z; }
+    if (c < fim) o.push(`• a partir de ${dm(c)}`);
+    return o.slice(0, 5).join('\n');
+  }
+  const textoPromo = h => promo.replace(/\{(\w+)\}/g, (m, k) => ({nome: h.nome.trim().split(/\s+/)[0], casa: S.config.site_nome, datas_livres: livres(), link: S.site})[k] ?? m);
+  const fonNum = h => (h.telefone || '').replace(/\D/g, '').replace(/^0+/, '');
+  const jaFicou = h => S.reservas.filter(b => b.hospede == h.id && b.ativa && b.saida <= S.hoje).length;
+  const mesmos = h => { const k = fonNum(h).slice(-10); return S.hospedes.filter(x => x.id == h.id || (k.length > 9 && fonNum(x).slice(-10) == k)); };
+  const temReserva = h => mesmos(h).some(x => S.reservas.some(b => b.hospede == x.id && b.ativa && b.saida > S.hoje));
+  const recente = h => mesmos(h).some(x => x.promoEm && (Date.now() - new Date(x.promoEm + 'Z')) < 15 * 864e5);
+  function contatos() { // uma vez por telefone, mesmo que o cadastro esteja repetido
+    const v = new Set(), fora = new Set(S.hospedes.filter(h => h.semPromo).map(h => fonNum(h).slice(-10)));
+    return S.hospedes.filter(h => { const n = fonNum(h), k = n.slice(-10); if (n.length < 10 || v.has(k) || (!h.semPromo && fora.has(k))) return false; if (publico == 'clientes' && !S.hospedes.some(x => fonNum(x).slice(-10) == k && jaFicou(x))) return false; v.add(k); return true; });
+  }
+  const escolhidos = () => contatos().filter(h => sel.has(h.id) && !h.semPromo);
+  const padraoSel = () => sel = new Set(contatos().filter(h => !h.semPromo && !temReserva(h) && !recente(h)).map(h => h.id));
+  function contaSel() { const n = escolhidos().length, b = $('#pr-vai'); if (b) { b.disabled = !n; b.textContent = n ? `Enviar para ${n} ${n == 1 ? 'pessoa' : 'pessoas'}` : 'Escolha quem recebe'; } }
+  function fichaEnvio() {
+    const h = fila[pos], feitos = fila.filter(x => x.ok).length;
+    if (!h) { abre('Divulgação pronta', `<p>${feitos ? `Você abriu a conversa com ${feitos} ${feitos == 1 ? 'pessoa' : 'pessoas'}.` : 'Nenhuma mensagem foi aberta.'} As respostas chegam no seu WhatsApp.</p><button class="bt cheio" data-fecha>Fechar</button>`); return; }
+    const p = S.hospedes.find(x => x.id == h.id), t = textoPromo(p);
+    abre(`${pos + 1} de ${fila.length}: ${esc(p.nome)}`, `<div class="papel" style="max-height:38vh">${esc(t)}</div><p>Toque em abrir, envie no WhatsApp e volte aqui. A próxima pessoa já vai estar na tela.</p><div class="bts"><a class="bt cheio" target="_blank" rel="noopener" data-envia href="${esc(wa(p.telefone, t))}">Abrir no WhatsApp</a><button class="bt" data-pula>Pular</button><button class="bt" data-tira>Não quer receber</button>${pos ? '<button class="bt" data-volta1>Voltar uma</button>' : ''}</div><p class="erro" role="alert"></p>`);
+  }
+
   const T = {
+    divulgar() {
+      if (promo === null) promo = S.promo; if (!sel) padraoSel();
+      const q = busca.toLowerCase(), C = contatos(), L = C.filter(h => (h.nome + h.telefone).toLowerCase().includes(q)), ex = C.find(h => sel.has(h.id)) || {nome: 'Maria'};
+      return cabe('Divulgar') + `<div class="duas"><section class="cx"><h2>1. Mensagem</h2><div class="bts" style="margin-bottom:12px">${Object.entries(MODELOS).map(([k, m]) => `<button class="bt" data-mod="${k}">${m[0]}</button>`).join('')}</div><textarea id="pr" aria-label="Mensagem de divulgação" style="min-height:300px">${esc(promo)}</textarea><p style="margin:6px 0 12px">{nome}, {casa}, {datas_livres} e {link} são preenchidos sozinhos.</p><button class="bt" data-prs>Salvar mensagem</button><h3 style="margin:20px 0 8px">Como chega para ${esc(ex.nome.split(' ')[0])}</h3><div class="papel" id="pr-ver" style="background:#e2f5df;max-height:none">${esc(textoPromo(ex))}</div></section>
+      <section class="cx"><h2>2. Quem recebe</h2><div class="filtro"><select id="pr-pub" aria-label="Público"><option value="clientes"${publico == 'clientes' ? ' selected' : ''}>Já se hospedaram</option><option value="todos"${publico == 'todos' ? ' selected' : ''}>Todos os contatos</option></select><input id="busca" type="search" placeholder="Buscar por nome" aria-label="Buscar" value="${esc(busca)}"></div><div class="bts" style="margin-bottom:8px"><button class="bt" data-todos="1">Marcar todos</button><button class="bt" data-todos="0">Desmarcar todos</button></div>
+      ${L.map(h => `<label class="linha" style="font-weight:400;cursor:pointer"><input type="checkbox" data-sel="${h.id}" id="s${h.id}"${sel.has(h.id) && !h.semPromo ? ' checked' : ''}${h.semPromo ? ' disabled' : ''}><span class="g"><b>${esc(h.nome)}</b><small>${[h.semPromo ? 'Pediu para não receber' : '', temReserva(h) ? 'tem reserva marcada' : '', h.promoEm ? 'última divulgação em ' + br(h.promoEm) : '', esc(h.telefone)].filter(Boolean).join(', ')}</small></span>${h.semPromo ? `<button class="bt" data-poe="${h.id}">Liberar</button>` : ''}</label>`).join('') || `<p class="vazio">${publico == 'clientes' ? 'Ninguém com telefone e estadia encerrada ainda. Veja em “Todos os contatos”.' : 'Nenhum contato com telefone.'}</p>`}
+      <button class="bt cheio" id="pr-vai" data-prvai style="width:100%;margin-top:16px;min-height:52px"></button><p style="margin-top:10px">O WhatsApp abre com a mensagem pronta e você só toca em enviar, uma pessoa por vez. Quem já tem reserva ou recebeu nos últimos 15 dias começa desmarcado.</p></section></div>`;
+    },
     inicio() {
       const h = S.hoje, mes = h.slice(0, 7), novos = S.reservas.filter(b => b.origem == 'site' && b.status == 'pendente' && b.ativa), prox = S.reservas.filter(b => b.status == 'confirmada' && b.saida >= h).slice(0, 5);
       const rec = S.pagamentos.filter(p => p.pago && (p.pagoEm || p.vence).startsWith(mes)).reduce((a, p) => a + p.valor, 0);
@@ -62,7 +105,7 @@ function iniciarPainel(api, op = {}) {
     },
     hospedes() {
       const q = busca.toLowerCase(), L = S.hospedes.filter(h => (h.nome + h.telefone + h.cpf).toLowerCase().includes(q));
-      return cabe('Hóspedes', (op.demo ? '' : '<a class="bt" href="/painel/exportar/hospedes.csv">Baixar planilha</a>') + '<button class="bt cheio" data-h="0">Novo hóspede</button>') + `<div class="filtro"><input id="busca" type="search" placeholder="Buscar por nome, telefone ou CPF" aria-label="Buscar" value="${esc(busca)}"></div><section class="cx">${L.map(h => { const n = S.reservas.filter(b => b.hospede == h.id && b.status == 'confirmada').length; return `<button class="linha" data-h="${h.id}"><span class="g"><b>${esc(h.nome)}</b><small>${esc(h.telefone || 'sem telefone')}</small></span><span class="v"><small>${n} ${n == 1 ? 'estadia' : 'estadias'}</small></span></button>`; }).join('') || '<p class="vazio">Nenhum hóspede encontrado.</p>'}</section>`;
+      return cabe('Hóspedes', (op.demo ? '' : '<a class="bt" href="/painel/exportar/hospedes.csv">Baixar planilha</a>') + '<button class="bt" data-t="divulgar">Enviar divulgação</button><button class="bt cheio" data-h="0">Novo hóspede</button>') + `<div class="filtro"><input id="busca" type="search" placeholder="Buscar por nome, telefone ou CPF" aria-label="Buscar" value="${esc(busca)}"></div><section class="cx">${L.map(h => { const n = S.reservas.filter(b => b.hospede == h.id && b.status == 'confirmada').length; return `<button class="linha" data-h="${h.id}"><span class="g"><b>${esc(h.nome)}</b><small>${esc(h.telefone || 'sem telefone')}</small></span><span class="v"><small>${n} ${n == 1 ? 'estadia' : 'estadias'}</small></span></button>`; }).join('') || '<p class="vazio">Nenhum hóspede encontrado.</p>'}</section>`;
     },
     financeiro() {
       const V = S.pagamentos.filter(p => B(p.reserva)?.status != 'cancelada' || p.pago), ab = V.filter(p => !p.pago), pg = V.filter(p => p.pago).sort((a, b) => (b.pagoEm || b.vence) < (a.pagoEm || a.vence) ? -1 : 1);
@@ -95,7 +138,7 @@ function iniciarPainel(api, op = {}) {
         + `<section class="cx"><h2>Mensagem de WhatsApp</h2><textarea id="mg" aria-label="Mensagem de WhatsApp">${esc(S.mensagem)}</textarea><p style="margin:6px 0 12px">Pode usar {nome}, {check_in}, {check_out}, {status}, {valor} e {link}.</p><button class="bt cheio" data-mg>Salvar mensagem</button></section>`
         + (op.demo ? '' : '<section class="cx"><h2>Trocar senha</h2><form id="fs" class="campos solta"><label>Senha atual<input type="password" name="atual" autocomplete="current-password" required></label><label>Nova senha<input type="password" name="nova" minlength="8" autocomplete="new-password" required></label><div class="todo"><button class="bt cheio">Trocar senha</button></div></form></section>');
     },
-    mais() { return cabe('Mais') + `<div class="mais">${MENU.filter(m => ['hospedes', 'precos', 'contrato', 'canais', 'site', 'ajustes'].includes(m[0])).map(([k, n]) => `<button data-t="${k}">${n}</button>`).join('')}${op.demo ? '' : '<a href="/" target="_blank">Abrir o site</a><a href="/sair">Sair</a>'}</div>`; }
+    mais() { return cabe('Mais') + `<div class="mais">${MENU.filter(m => ['hospedes', 'divulgar', 'precos', 'contrato', 'canais', 'site', 'ajustes'].includes(m[0])).map(([k, n]) => `<button data-t="${k}">${n}</button>`).join('')}${op.demo ? '' : '<a href="/" target="_blank">Abrir o site</a><a href="/sair">Sair</a>'}</div>`; }
   };
   function linhaP(p) { const b = B(p.reserva), at = !p.pago && p.vence < S.hoje; return `<div class="linha"><button class="linha g" style="border:0;padding:0" data-r="${p.reserva}"><span class="g"><b>${esc(H(b.hospede).nome)}</b><small>${esc(p.nota || 'Parcela')}, ${p.pago ? 'pago em ' + br(p.pagoEm) : 'vence em ' + br(p.vence)}</small></span></button><span class="v">${R$(p.valor)}<br>${p.pago ? tag('pago') : at ? tag('atrasado') : ''}</span>${p.pago ? '' : `<button class="bt" data-pago="${p.id}">Recebi</button>`}</div>`; }
   function formC(cs, tit, sub = '') { return `<form class="cx" data-cfg><h2>${tit}</h2>${sub ? `<p style="margin:-6px 0 14px">${sub}</p>` : ''}<div class="campos solta">${cs.map(([k, n, d, g]) => `<label class="${g ? 'todo' : ''}">${n}${d ? `<small>${d}</small>` : ''}${g == 2 ? `<textarea id="c-${k}" name="${k}">${esc(S.config[k])}</textarea>` : `<input id="c-${k}" name="${k}" value="${esc(S.config[k])}">`}</label>`).join('')}</div><button class="bt cheio" style="margin-top:14px">Salvar</button></form>`; }
@@ -104,7 +147,7 @@ function iniciarPainel(api, op = {}) {
     const it = (k, n) => `<button data-t="${k}" class="${tela == k ? 'on' : ''}"${tela == k ? ' aria-current="page"' : ''}>${ic(k)}${n}</button>`;
     $('#lado').innerHTML = `<div class="tit">${esc(S.config.site_nome)}</div>` + MENU.map(([k, n]) => it(k, n)).join('') + (op.demo ? '' : '<a class="fim" href="/" target="_blank">Abrir o site</a><a href="/sair">Sair</a>');
     const b5 = ['inicio', 'calendario', 'reservas', 'financeiro']; $('#baixo').innerHTML = [...b5.map(k => [k, MENU.find(m => m[0] == k)[1]]), ['mais', 'Mais']].map(([k, n]) => it(k, n)).join('').replace(/data-t="mais" class=""/, `data-t="mais" class="${b5.includes(tela) ? '' : 'on'}"`);
-    $('#miolo').innerHTML = T[tela](); if (topo) scrollTo(0, 0);
+    $('#miolo').innerHTML = T[tela](); if (tela == 'divulgar') contaSel(); if (topo) scrollTo(0, 0);
   }
   const vai = t => { tela = t; busca = ''; pinta(true); };
 
@@ -136,8 +179,17 @@ function iniciarPainel(api, op = {}) {
 
   /* cliques */
   raiz.addEventListener('click', async e => {
-    const el = e.target.closest('button,a,[data-dia],[data-r],[data-bl]'); if (!el || !raiz.contains(el)) return; const d = el.dataset;
+    const el = e.target.closest('button,a,label.linha,[data-dia],[data-r],[data-bl]'); if (!el || !raiz.contains(el)) return; const d = el.dataset;
     if ('fecha' in d) F.close();
+    else if (d.mod) { promo = MODELOS[d.mod][1](); pinta(); }
+    else if ('prs' in d) faz(api.salvar('config', {promo}), 'Mensagem salva');
+    else if (d.todos) { const q = busca.toLowerCase(); contatos().filter(h => !h.semPromo && (h.nome + h.telefone).toLowerCase().includes(q)).forEach(h => d.todos == 1 ? sel.add(h.id) : sel.delete(h.id)); pinta(); }
+    else if (d.poe) { e.preventDefault(); faz(api.salvar('divulgacao', {id: +d.poe, semPromo: false}), 'Liberado para receber'); }
+    else if ('prvai' in d) { if (!promo.trim()) return aviso('Escreva a mensagem primeiro.'); fila = escolhidos().map(h => ({id: h.id})); pos = 0; api.salvar('config', {promo}).catch(() => {}); fichaEnvio(); }
+    else if ('envia' in d) { const h = fila[pos]; h.ok = true; sel.delete(h.id); pos++; setTimeout(async () => { fichaEnvio(); await faz(api.salvar('divulgacao', {id: h.id, enviado: true})); }, 400); }
+    else if ('pula' in d) { pos++; fichaEnvio(); }
+    else if ('volta1' in d) { pos--; fichaEnvio(); }
+    else if ('tira' in d) { const h = fila[pos]; if (await faz(api.salvar('divulgacao', {id: h.id, semPromo: true}), 'Não recebe mais divulgação')) { sel.delete(h.id); pos++; fichaEnvio(); } }
     else if (d.t) vai(d.t);
     else if ('nova' in d) fichaR(0);
     else if ('bloq' in d) fichaB(0);
@@ -172,10 +224,12 @@ function iniciarPainel(api, op = {}) {
     else if (f.dataset.salva) { if (await faz(api.salvar(f.dataset.salva, {...o, id}), 'Salvo', true) && f.dataset.volta) fichaR(+f.dataset.volta); }
     bt.disabled = false;
   });
-  raiz.addEventListener('input', e => { if (e.target.id == 'busca') { busca = e.target.value; const p = e.target.selectionStart; pinta(); const n = $('#busca'); n.focus(); n.setSelectionRange(p, p); } });
+  raiz.addEventListener('input', e => { if (e.target.id == 'pr') { promo = e.target.value; const h = contatos().find(h => sel.has(h.id)) || {nome: 'Maria'}; $('#pr-ver').textContent = textoPromo(h); } if (e.target.id == 'busca') { busca = e.target.value; const p = e.target.selectionStart; pinta(); const n = $('#busca'); n.focus(); n.setSelectionRange(p, p); } });
   raiz.addEventListener('change', e => {
     const t = e.target;
-    if (t.id == 'filtro') { filtro = t.value; pinta(); }
+    if (t.dataset.sel) { t.checked ? sel.add(+t.dataset.sel) : sel.delete(+t.dataset.sel); contaSel(); }
+    else if (t.id == 'pr-pub') { publico = t.value; padraoSel(); pinta(); }
+    else if (t.id == 'filtro') { filtro = t.value; pinta(); }
     else if (t.id == 'fr-h') F.querySelector('#fr-n').hidden = !!t.value, F.querySelector('#fr-n').style.display = t.value ? 'none' : '';
     else if (t.dataset.arq && t.files[0]) { aviso('Enviando imagem…'); faz(api.arquivo(t.dataset.arq, t.files[0]), 'Imagem enviada'); }
     else if (t.dataset.leg) { const f = S.fotos.find(x => x.id == t.dataset.leg); faz(api.salvar('fotos', {...f, legenda: t.value}), 'Legenda salva'); }
