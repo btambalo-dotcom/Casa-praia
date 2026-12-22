@@ -1,0 +1,57 @@
+<header class="topo">
+<a class="marca" href="#inicio"><svg viewBox="0 0 50 40" aria-hidden="true"><path d="M3 20C3 8 14 3 26 3s21 6 21 16-8 13-20 13S3 32 3 20z" fill="#1f3f8a"/><circle cx="35" cy="14" r="5" fill="#ffd34d"/><path d="M12 31c1-7 3-11 6-15" stroke="#fff" stroke-width="2" fill="none"/><path d="M18 16c-4-3-7-2-9 0m9 0c-1-4-4-6-7-6m7 6c1-4 4-5 7-4m-7 4c4-1 6 1 7 4" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round"/><path d="M7 32c9-4 22 2 36-3-6 9-28 11-36 3z" fill="#4fae78"/></svg><span data-c="site_nome"></span></a>
+<nav aria-label="Seções"><a href="#casa">A casa</a><a href="#fotos">Fotos</a><a href="#video">Vídeo</a><a href="#regiao">Bertioga</a><a href="#saber">Dúvidas</a></nav>
+<a class="botao" href="#reservar">Ver datas livres</a>
+</header>
+<main id="inicio">
+<section class="abre">
+<div class="txt"><h1 data-c="site_titulo"></h1><p data-c="site_texto"></p>
+<div class="busca"><button type="button" class="campo" data-ir><small>Entrada</small><b data-ver="ini">Escolher</b></button><button type="button" class="campo" data-ir><small>Saída</small><b data-ver="fim">Escolher</b></button><a class="botao" href="#reservar">Ver datas livres</a></div></div>
+<div class="foto"><img id="capa" alt="Fachada verde da casa, com rede azul na varanda e cadeira de praia na porta" fetchpriority="high"></div>
+</section>
+<section class="tem" aria-label="Resumo da casa"><div><b>2 suítes</b>no andar de cima</div><div><b id="cap"></b>para dormir</div><div><b>1 vaga</b>dentro do condomínio</div><div><b>Casa inteira</b>só para o seu grupo</div></section>
+
+<section class="faixa" id="casa"><div class="larg">
+<h2>Chegou, largou a mala, foi para a praia</h2>
+<div class="andar" id="terreo"></div>
+<div class="nivel"><h2>Lá em cima, duas suítes e a rede</h2><div class="andar" id="cima"></div></div>
+</div></section>
+
+<section id="fotos" class="faixa" style="padding-inline:0;padding-top:0"><div class="cab" style="padding-inline:max(5vw,18px)"><h2>Todas as fotos</h2><div class="setas"><button type="button" data-rola="-1" aria-label="Fotos anteriores">←</button><button type="button" data-rola="1" aria-label="Próximas fotos">→</button></div></div><div class="fita" id="fita" tabindex="0" aria-label="Galeria de fotos"></div></section>
+
+<section class="faixa tour" id="video"><div class="larg"><div><h2>Entre e dê uma volta pela casa</h2><p style="margin-top:16px">Vídeo gravado na própria casa, da porta de entrada até as suítes. Toque em um ambiente para ir direto a ele.</p><ol id="caps"></ol></div>
+<video id="filme" controls playsinline muted preload="none"></video></div></section>
+
+<section class="faixa reserva" id="reservar"><div class="larg">
+<h2>Escolha suas datas</h2><p style="margin-top:12px">Toque no dia da entrada e depois no dia da saída. O calendário já mostra só o que está livre.</p>
+<div class="quadro"><div class="agenda"><div class="navm"><button type="button" id="mAnt" aria-label="Mês anterior">←</button><button type="button" id="mProx" aria-label="Próximo mês">→</button></div><div class="meses" id="meses"></div>
+<div class="leg"><span><i style="background:#fff"></i>Livre</span><span><i style="background:repeating-linear-gradient(-45deg,#d9dcd6 0 4px,#fff 4px 7px)"></i>Ocupado</span><span><i style="background:var(--azul)"></i>Sua escolha</span></div><div class="tabela" id="tabela"></div></div>
+<form class="pedido" id="pedido" novalidate>
+<div class="datas"><div><small>Entrada</small><span data-ver="ini">Escolher</span></div><div><small>Saída</small><span data-ver="fim">Escolher</span></div></div>
+<dl class="conta" id="conta"></dl>
+<label>Hóspedes<select id="p-hospedes" name="hospedes"></select></label>
+<label>Seu nome<input id="p-nome" name="nome" autocomplete="name" required></label>
+<label>WhatsApp com DDD<input id="p-telefone" name="telefone" type="tel" autocomplete="tel" inputmode="tel" required></label>
+<label>E-mail (opcional)<input id="p-email" name="email" type="email" autocomplete="email"></label>
+<label>Recado (opcional)<textarea id="p-mensagem" name="mensagem" rows="2"></textarea></label>
+<label class="robo" aria-hidden="true">Site<input id="p-site" name="site" tabindex="-1" autocomplete="off"></label>
+<p class="erro" id="p-erro" role="alert"></p>
+<button class="botao" id="p-enviar">Pedir reserva</button>
+<p class="aviso">Você não paga nada agora. As datas ficam seguras enquanto confirmamos com você.</p>
+<div class="feito" role="status"><h3>Pedido recebido!</h3><p id="f-txt"></p><a class="botao" id="f-wa" target="_blank" rel="noopener">Avisar pelo WhatsApp</a><a class="botao claro" id="f-link">Acompanhar minha reserva</a></div>
+</form></div>
+<ol class="passos"><li><b>Peça as datas</b>Leva um minuto, sem cadastro nem cartão.</li><li><b>Receba a confirmação</b>O proprietário responde e envia seu link da reserva.</li><li><b>Assine pelo celular</b>O contrato já vem pronto, com suas datas e valores.</li><li><b>Venha para a praia</b>Os dados de acesso aparecem no link perto da chegada.</li></ol>
+</div></section>
+
+<section class="faixa regiao" id="regiao"><div class="larg"><div><h2>Bertioga tem 33 km de praia</h2><p style="margin-top:16px">A cidade fica a cerca de 110 km de São Paulo, bem na divisa entre a Baixada Santista e o Litoral Norte.</p></div>
+<dl><div><dt>Centro e calçadão</dt><dd>Orla movimentada, com água de coco de frente para o mar e estrutura por perto.</dd></div><div><dt>Forte São João</dt><dd>Considerado a fortificação mais antiga do Brasil, concluído em 1547.</dd></div><div><dt>Canal de Bertioga</dt><dd>Passeios de escuna, pesca, manguezais e a balsa para o Guarujá.</dd></div><div><dt>Guaratuba e Itaguaré</dt><dd>Praias mais vazias e cercadas de natureza, boas para passar o dia.</dd></div></dl></div></section>
+
+<section class="faixa" id="saber"><div class="larg saber"><h2>Antes de reservar</h2><div>
+<details open><summary>Horários de entrada e saída</summary><div id="q-hora"></div></details>
+<details><summary>Como funciona o pagamento</summary><div id="q-pag"></div></details>
+<details><summary>O que tem na casa</summary><div>Geladeira, fogão, micro-ondas, purificador de água, louças e panelas. Na sala, TV, sofás e mesa para seis. Nas suítes, camas, armários e banheiro próprio. Na varanda, rede.</div></details>
+<details><summary>Regras da casa</summary><div id="q-regras"></div></details></div></div></section>
+</main>
+<footer class="pe"><div class="larg"><div><b data-c="site_nome"></b><br>Centro, Bertioga, São Paulo<br><a id="pe-wa" hidden target="_blank" rel="noopener"></a></div><a class="painel-link" href="/painel">Área do proprietário</a></div></footer>
+<div class="barra" id="barra"><b id="barra-txt">Datas livres no site</b><a class="botao" href="#reservar">Reservar</a></div>
+<dialog class="lupa" id="lupa" aria-label="Foto ampliada"><div class="li"><span id="l-conta"></span><button type="button" id="l-fecha">Fechar</button></div><img id="l-img" alt=""><div class="li"><button type="button" id="l-ant" aria-label="Foto anterior">←</button><span id="l-leg"></span><button type="button" id="l-prox" aria-label="Próxima foto">→</button></div></dialog>

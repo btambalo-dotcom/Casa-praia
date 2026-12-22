@@ -1,11 +1,4 @@
-{% extends 'base.html' %}{% block content %}
-<div class='row justify-content-center'><div class='col-md-6 col-lg-4'>
-<div class='card'><div class='card-body'>
-<h1 class='h5'>Entrar</h1>
-<form method='post'>
-<div class='mb-3'><label class='form-label'>Usuário</label><input name='username' class='form-control' required autofocus></div>
-<div class='mb-3'><label class='form-label'>Senha</label><input type='password' name='password' class='form-control' required></div>
-<button class='btn btn-primary w-100'>Entrar</button>
-</form>
-</div></div></div></div>
-{% endblock %}
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Entrar | {{ c.site_nome }}</title><link rel="icon" href="{{ url_for('static', filename='icone.svg') }}"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&family=Jost:wght@600&display=swap"><link rel="stylesheet" href="{{ url_for('static', filename='painel.css') }}">
+<style>body{display:grid;place-items:center;padding:18px;background:#a9cfb3!important}form{width:min(400px,100%);display:grid;gap:16px;margin:0!important}</style></head>
+<body class="painel"><form class="cx" method="post"><h1>{{ c.site_nome }}</h1><p>Área do proprietário</p>{% if erro %}<p role="alert" style="color:#a02308;font-weight:600">{{ erro }}</p>{% endif %}
+<label>Usuário<input name="usuario" autocomplete="username" autocapitalize="none" required></label><label>Senha<input name="senha" type="password" autocomplete="current-password" required></label><label style="font-weight:400"><input type="checkbox" name="lembrar" value="1">Continuar conectado</label><button class="bt cheio">Entrar</button><a href="/">Voltar para o site</a></form></body></html>

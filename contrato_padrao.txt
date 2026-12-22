@@ -1,0 +1,50 @@
+CONTRATO DE LOCAÇÃO PARA TEMPORADA
+
+Pelo presente instrumento particular, as partes abaixo identificadas ajustam a locação do imóvel descrito neste contrato, para fins exclusivamente residenciais e por temporada, nos termos dos artigos 48 a 50 da Lei nº 8.245/1991.
+
+LOCADOR: {locador_nome}, CPF {locador_cpf}.
+LOCATÁRIO: {nome}, CPF {cpf}, RG {rg}, residente em {endereco}, telefone {telefone}, e-mail {email}.
+
+CLÁUSULA 1ª – DO IMÓVEL
+O LOCADOR cede em locação ao LOCATÁRIO o imóvel mobiliado {imovel}, situado em {imovel_endereco}, com os móveis e utensílios relacionados na Cláusula 9ª.
+
+CLÁUSULA 2ª – DO PRAZO
+A locação tem início em {check_in}, a partir das {hora_entrada}, e término em {check_out}, até as {hora_saida}, somando {noites} noite(s). Findo o prazo, o LOCATÁRIO deverá devolver o imóvel livre de pessoas e bens, independentemente de aviso.
+
+CLÁUSULA 3ª – DO VALOR E DO PAGAMENTO
+O valor total da locação é de {valor}, a ser pago por {forma_pagamento}, conforme abaixo:
+{parcelas}
+Chave PIX para pagamento: {pix_chave}. A reserva somente se considera garantida após a compensação do sinal.
+
+CLÁUSULA 4ª – DOS OCUPANTES
+O imóvel será ocupado por até {hospedes} pessoa(s). Acompanhantes informados: {acompanhantes}. A entrada de pessoas além desse número depende de autorização prévia e escrita do LOCADOR.
+
+CLÁUSULA 5ª – DO CANCELAMENTO
+{cancelamento}
+
+CLÁUSULA 6ª – DA CAUÇÃO
+{caucao}
+
+CLÁUSULA 7ª – DO USO E DA CONSERVAÇÃO
+O LOCATÁRIO recebe o imóvel limpo e em bom estado e se obriga a devolvê-lo nas mesmas condições, ressalvado o desgaste natural do uso. Danos, perdas ou quebras causados pelo LOCATÁRIO ou por seus acompanhantes serão por ele indenizados pelo valor do reparo ou da reposição. É vedado ceder, emprestar ou sublocar o imóvel.
+
+CLÁUSULA 8ª – DAS REGRAS DA CASA E DO CONDOMÍNIO
+O LOCATÁRIO e seus acompanhantes se comprometem a cumprir o regulamento do condomínio e as seguintes regras:
+{regras}
+
+CLÁUSULA 9ª – DOS MÓVEIS E UTENSÍLIOS
+Integram a locação, no estado em que se encontram:
+{inventario}
+Qualquer divergência deverá ser comunicada ao LOCADOR nas primeiras 24 horas da estadia.
+
+CLÁUSULA 10ª – DOS DADOS PESSOAIS
+Os dados do LOCATÁRIO e dos acompanhantes serão usados apenas para este contrato, para o cadastro na portaria e para o cumprimento de obrigações legais, conforme a Lei nº 13.709/2018.
+
+CLÁUSULA 11ª – DA ASSINATURA ELETRÔNICA E DO FORO
+As partes aceitam a assinatura eletrônica deste contrato, com registro de data, hora e endereço de IP, nos termos do artigo 10, § 2º, da Medida Provisória nº 2.200-2/2001. Fica eleito o foro da Comarca de Bertioga, Estado de São Paulo, para resolver questões deste contrato.
+
+Bertioga, {data_contrato_extenso}.
+
+{assinatura_locador}
+
+{assinatura_locatario}

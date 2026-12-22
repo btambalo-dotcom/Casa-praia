@@ -1,0 +1,9 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><meta name="theme-color" content="#1f3f8a">
+<title>Painel | {{ c.site_nome }}</title><link rel="icon" href="{{ url_for('static', filename='icone.svg') }}"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700;800&family=Jost:wght@600&display=swap"><link rel="stylesheet" href="{{ url_for('static', filename='painel.css') }}"></head>
+<body class="painel">{% include 'painel_corpo.html' %}<script src="{{ url_for('static', filename='painel.js') }}"></script>
+<script>{
+const vai = async (u, o = {}) => { let r, j; try { r = await fetch('/api/painel/' + u, o); j = await r.json(); } catch (e) { throw Error('Sem conexão com o sistema. Tente de novo.'); } if (r.status == 401) { location = '/login'; } if (!r.ok) throw Error(j.erro || 'Não deu certo. Tente de novo.'); return j; };
+const post = (u, d) => vai(u, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Casa': '1'}, body: JSON.stringify(d || {})});
+iniciarPainel({estado: () => vai('estado'), salvar: (c, d) => post('salvar/' + c, d), excluir: (c, i) => post(`excluir/${c}/${i}`), sincronizar: () => post('sincronizar'), contrato: i => vai('contrato/' + i), senha: d => post('senha', d),
+  arquivo: (t, f) => { const d = new FormData(); d.append('arquivo', f); return vai('arquivo/' + t, {method: 'POST', headers: {'X-Casa': '1'}, body: d}); }});
+}</script></body></html>

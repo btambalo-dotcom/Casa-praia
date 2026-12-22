@@ -1,0 +1,17 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>{{ c.site_nome }}: casa de praia em Bertioga para temporada</title>
+<meta name="description" content="{{ c.site_texto }}"><meta name="theme-color" content="#a9cfb3">
+<meta property="og:title" content="{{ c.site_titulo }}"><meta property="og:description" content="{{ c.site_texto }}"><meta property="og:type" content="website"><meta property="og:locale" content="pt_BR">
+<meta property="og:image" content="{{ url_for('static', filename='fotos/condominio.jpg', _external=True) }}">
+<link rel="icon" href="{{ url_for('static', filename='icone.svg') }}">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&family=Jost:wght@600&display=swap">
+<link rel="stylesheet" href="{{ url_for('static', filename='site.css') }}"></head>
+<body class="site">{% include 'site_corpo.html' %}
+<script src="{{ url_for('static', filename='site.js') }}"></script>
+<script>{
+const pega = async (u, o) => { let r, j; try { r = await fetch(u, o); j = await r.json(); } catch (e) { throw Error('Sem conexão. Tente de novo.'); } if (!r.ok) throw Error(j.erro || 'Algo deu errado. Tente de novo.'); return j; };
+iniciarSite({{ d|tojson }}, {
+  disponibilidade: () => pega('/api/disponibilidade'),
+  pedido: p => pega('/api/pedido', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(p)})
+}, '/static/');
+}</script></body></html>

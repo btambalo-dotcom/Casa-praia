@@ -1,861 +1,1200 @@
+"""Casa Vila dos Corais: site de reservas + painel de gestão.
 
-import os, io, csv, re, base64
-from datetime import datetime, date
-from dotenv import load_dotenv
-from flask import Flask, render_template, request, redirect, url_for, jsonify, flash, send_file, send_from_directory
-from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import or_
-from flask_login import LoginManager, login_user, login_required, logout_user, current_user
-from werkzeug.security import generate_password_hash, check_password_hash
+Tem banco próprio (casa.db). No primeiro início, copia hóspedes, reservas e
+pagamentos do sistema antigo (app.db), que fica guardado sem nenhuma mudança.
+"""
+import base64, csv, hashlib, io, ipaddress, os, re, secrets, socket, sqlite3, threading, time
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import quote as urlq, urlparse
+from zoneinfo import ZoneInfo
+
 import requests
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
-from reportlab.lib.units import cm
-from reportlab.lib.utils import ImageReader
+from dotenv import load_dotenv
+from flask import (Flask, Response, abort, jsonify, redirect, render_template, request,
+                   send_file, url_for)
+from flask_login import LoginManager, current_user, login_required, login_user, logout_user
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import inspect, text
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
+AQUI = os.path.dirname(os.path.abspath(__file__))
+SP = ZoneInfo("America/Sao_Paulo")
 
-def get_database_url():
-    url = os.getenv("DATABASE_URL")
-    if url: return url
-    if os.path.isdir("/var/data"): return "sqlite:////var/data/app.db"
-    if os.getenv("RENDER", "false").lower() == "true" or os.getenv("RENDER_EXTERNAL_URL"): return "sqlite:////tmp/app.db"
+
+def banco_novo(pasta, origem):
+    """Banco próprio em pasta/casa.db. Na primeira vez, copia os dados do sistema antigo sem mexer nele."""
+    novo = os.path.join(pasta, "casa.db")
+    if os.path.exists(novo) or not origem:
+        return novo
+    tmp = novo + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    if origem.startswith("sqlite"):
+        antigo = origem.split("sqlite:///", 1)[-1]
+        if not os.path.exists(antigo):
+            return novo
+        de, para = sqlite3.connect(f"file:{antigo}?mode=ro", uri=True), sqlite3.connect(tmp)
+        with para:
+            de.backup(para)
+        de.close()
+        para.close()
+    else:
+        from sqlalchemy import MetaData, create_engine
+        a, b = create_engine(origem), create_engine("sqlite:///" + tmp)
+        achadas = set(inspect(a).get_table_names())
+        meta = MetaData()
+        meta.reflect(a, only=[t for t in ("user", "setting", "guest", "booking", "payment") if t in achadas])
+        with a.connect() as ca, b.begin() as cb:
+            for t in meta.sorted_tables:
+                for c in t.columns:  # valores padrão do Postgres não existem no SQLite
+                    c.server_default = None
+                t.create(cb)
+                linhas = [dict(x) for x in ca.execute(t.select()).mappings()]
+                if linhas:
+                    cb.execute(t.insert(), linhas)
+        a.dispose()
+        b.dispose()
+    os.replace(tmp, novo)
+    print("Dados do sistema antigo copiados para casa.db", flush=True)
+    return novo
+
+
+def database_url():
+    url = (os.getenv("DATABASE_URL") or "").replace("postgres://", "postgresql://", 1)
+    if os.path.isdir("/var/data"):
+        return "sqlite:///" + banco_novo("/var/data", url or "sqlite:////var/data/app.db")
+    if url:
+        return url
+    if os.getenv("RENDER") or os.getenv("RENDER_EXTERNAL_URL"):
+        return "sqlite:////tmp/app.db"
     return "sqlite:///app.db"
 
-def _base_dir():
-    if os.path.isdir("/var/data"): return "/var/data"
-    if os.getenv("RENDER_EXTERNAL_URL"): return "/tmp"
-    return "."
 
-def get_contract_dir():
-    d = os.path.join(_base_dir(), "contracts")
-    os.makedirs(d, exist_ok=True); return d
+def pasta_assinaturas():  # pasta usada pelo sistema antigo
+    base = "/var/data" if os.path.isdir("/var/data") else "/tmp" if os.getenv("RENDER_EXTERNAL_URL") else AQUI
+    return os.path.join(base, "signatures")
 
-def get_signature_dir():
-    d = os.path.join(_base_dir(), "signatures")
-    os.makedirs(d, exist_ok=True); return d
-
-def allowed_image(filename):
-    if not filename:
-        return False
-    ext = filename.rsplit(".", 1)[-1].lower()
-    return ext in {"png", "jpg", "jpeg", "webp"}
 
 app = Flask(__name__)
-app.config["SQLALCHEMY_DATABASE_URI"] = get_database_url()
-app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-app.secret_key = os.getenv("SECRET_KEY", "dev-secret-key")
-app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
-
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.config.update(
+    SQLALCHEMY_DATABASE_URI=database_url(),
+    SQLALCHEMY_ENGINE_OPTIONS={"pool_pre_ping": True},
+    MAX_CONTENT_LENGTH=12 * 1024 * 1024,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=bool(os.getenv("RENDER")),
+)
 db = SQLAlchemy(app)
+C, Int, Str, Txt, Flt, Dt, DtT = (db.Column, db.Integer, db.String, db.Text, db.Float, db.Date, db.DateTime)
 
-# ===== MODELOS =====
+
+def agora():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def hoje():
+    return datetime.now(SP).date()
+
+
+# ================= TABELAS =================
 class User(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    username = db.Column(db.String(80), unique=True, nullable=False, index=True)
-    name = db.Column(db.String(120))
-    password_hash = db.Column(db.String(255), nullable=False)
-    is_admin = db.Column(db.Boolean, default=True)
-    def set_password(self, pw): self.password_hash = generate_password_hash(pw)
-    def check_password(self, pw): return check_password_hash(self.password_hash, pw)
-    is_authenticated = True
-    is_active = True
+    id = C(Int, primary_key=True)
+    username = C(Str(80), unique=True, nullable=False, index=True)
+    name = C(Str(120))
+    password_hash = C(Str(255), nullable=False)
+    is_admin = C(db.Boolean, default=True)
+    is_authenticated = is_active = True
     is_anonymous = False
-    def get_id(self): return str(self.id)
+
+    def get_id(self):
+        # muda junto com a senha: trocar a senha derruba os outros acessos
+        return f"{self.id}:{hashlib.sha256(self.password_hash.encode()).hexdigest()[:16]}"
+
 
 class Setting(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    key = db.Column(db.String(100), unique=True, index=True, nullable=False)
-    value = db.Column(db.Text)
+    id = C(Int, primary_key=True)
+    key = C(Str(100), unique=True, index=True, nullable=False)
+    value = C(Txt)
+
     @staticmethod
     def get(key, default=None):
         s = Setting.query.filter_by(key=key).first()
         return s.value if s else default
+
     @staticmethod
-    def set(key, value):
+    def put(key, value):
         s = Setting.query.filter_by(key=key).first()
-        if not s: s = Setting(key=key, value=value); db.session.add(s)
-        else: s.value = value
-        db.session.commit()
+        if s:
+            s.value = value
+        else:
+            db.session.add(Setting(key=key, value=value))
+
 
 class Guest(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(120), nullable=False, index=True)
-    phone = db.Column(db.String(50), index=True)
-    email = db.Column(db.String(120))
-    note = db.Column(db.Text)
-    cpf = db.Column(db.String(20), index=True)
-    rg = db.Column(db.String(30))
-    address = db.Column(db.String(255))
-    companions = db.Column(db.Text)  # um por linha
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    id = C(Int, primary_key=True)
+    name = C(Str(120), nullable=False, index=True)
+    phone = C(Str(50), index=True)
+    email = C(Str(120))
+    note = C(Txt)
+    cpf = C(Str(20), index=True)
+    rg = C(Str(30))
+    address = C(Str(255))
+    companions = C(Txt)
+    created_at = C(DtT, default=agora)
     bookings = db.relationship("Booking", backref="guest", lazy=True, cascade="all, delete-orphan")
 
+
 class Booking(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    guest_id = db.Column(db.Integer, db.ForeignKey("guest.id"), nullable=False, index=True)
-    check_in = db.Column(db.Date, nullable=False, index=True)
-    check_out = db.Column(db.Date, nullable=False, index=True)
-    price_total = db.Column(db.Float)
-    status = db.Column(db.String(20), default="pendente")
-    payment_method = db.Column(db.String(30))
-    note = db.Column(db.Text)
-    # Novos campos de pagamento
-    deposit_amount = db.Column(db.Float)  # sinal
-    installments_count = db.Column(db.Integer)
-    installment_value = db.Column(db.Float)
-    installments_due = db.Column(db.Text)  # datas em texto livre
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    payments = db.relationship("Payment", backref="booking", lazy="dynamic", cascade="all, delete-orphan")
+    id = C(Int, primary_key=True)
+    guest_id = C(Int, db.ForeignKey("guest.id"), nullable=False, index=True)
+    check_in = C(Dt, nullable=False, index=True)
+    check_out = C(Dt, nullable=False, index=True)
+    price_total = C(Flt)
+    status = C(Str(20), default="pendente")
+    payment_method = C(Str(30))
+    note = C(Txt)
+    deposit_amount = C(Flt)
+    installments_count = C(Int)
+    installment_value = C(Flt)
+    installments_due = C(Txt)
+    created_at = C(DtT, default=agora)
+    # novos
+    source = C(Str(30))
+    people = C(Int)
+    message = C(Txt)
+    token = C(Str(48), index=True)
+    hold_until = C(DtT)
+    signature = C(Txt)
+    signed_at = C(DtT)
+    signed_ip = C(Str(60))
+    signed_text = C(Txt)
+    payments = db.relationship("Payment", backref="booking", lazy=True, cascade="all, delete-orphan",
+                               order_by="Payment.due_date")
 
 
 class Payment(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    booking_id = db.Column(db.Integer, db.ForeignKey("booking.id"), nullable=False, index=True)
-    due_date = db.Column(db.Date, nullable=False, index=True)
-    amount = db.Column(db.Float, nullable=False)
-    status = db.Column(db.String(20), default="pendente", index=True)
-    paid_date = db.Column(db.Date)
-    note = db.Column(db.String(200))
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    id = C(Int, primary_key=True)
+    booking_id = C(Int, db.ForeignKey("booking.id"), nullable=False, index=True)
+    due_date = C(Dt, nullable=False, index=True)
+    amount = C(Flt, nullable=False)
+    status = C(Str(20), default="pendente", index=True)
+    paid_date = C(Dt)
+    note = C(Str(200))
+    created_at = C(DtT, default=agora)
 
 
-def save_payments_from_form(booking):
-    """Lê os campos payment_due_X/payment_amount_X e também o depósito inicial,
-    gravando tudo na tabela Payment ligada a esta reserva."""
-    # remove parcelas antigas
-    for p in booking.payments.all():
-        db.session.delete(p)
+class Block(db.Model):
+    id = C(Int, primary_key=True)
+    start = C(Dt, nullable=False)
+    end = C(Dt, nullable=False)
+    note = C(Str(200))
 
-    # ----- Depósito inicial (sinal) -----
-    dep_amount_str = (request.form.get("deposit_amount") or "").replace(",", ".").strip()
-    dep_date_str = (request.form.get("deposit_date") or "").strip()
 
+class Rate(db.Model):
+    id = C(Int, primary_key=True)
+    name = C(Str(80))
+    start = C(Dt, nullable=False)
+    end = C(Dt, nullable=False)  # última noite incluída
+    nightly = C(Flt, nullable=False)
+    min_nights = C(Int)
+
+
+class Feed(db.Model):
+    id = C(Int, primary_key=True)
+    name = C(Str(60), nullable=False)
+    url = C(Txt)
+    last_ok = C(DtT)
+    error = C(Str(300))
+
+
+class FeedEvent(db.Model):
+    id = C(Int, primary_key=True)
+    feed_id = C(Int, db.ForeignKey("feed.id"), nullable=False, index=True)
+    uid = C(Str(300))
+    start = C(Dt, nullable=False)
+    end = C(Dt, nullable=False)
+    summary = C(Str(300))
+
+
+class Photo(db.Model):
+    id = C(Int, primary_key=True)
+    file = C(Str(120))        # foto que veio com o site
+    data = C(db.LargeBinary)  # foto enviada pelo painel
+    caption = C(Str(160))
+    position = C(Int, default=0)
+    visible = C(db.Boolean, default=True)
+
+
+# ================= CONFIGURAÇÕES =================
+PADRAO = {
+    "site_nome": "Casa Vila dos Corais",
+    "site_titulo": "Sua casa de praia em Bertioga",
+    "site_texto": "Sobrado inteiro só para você, com duas suítes, rede na varanda e palmeiras na frente. "
+                  "No Centro de Bertioga, a poucos passos da praia.",
+    "whatsapp": "",
+    "max_hospedes": "6",
+    "min_noites": "2",
+    "hora_entrada": "14:00",
+    "hora_saida": "11:00",
+    "diaria": "0",
+    "diaria_fds": "0",
+    "taxa_limpeza": "0",
+    "sinal_pct": "50",
+    "saldo_dias": "7",
+    "segura_horas": "24",
+    "locador_nome": os.getenv("LOCADOR_NOME", "Divalcir Tambalo"),
+    "locador_cpf": os.getenv("LOCADOR_CPF", ""),
+    "imovel": os.getenv("IMOVEL_DESC", "Casa de Praia, Condomínio Vila dos Corais"),
+    "imovel_endereco": "Condomínio Vila dos Corais, Centro, Bertioga/SP",
+    "pix_chave": os.getenv("PIX_CHAVE", ""),
+    "pix_nome": "",
+    "wifi_nome": os.getenv("WIFI_NOME", ""),
+    "wifi_senha": os.getenv("WIFI_SENHA", ""),
+    "portaria_senha": os.getenv("PORTARIA_SENHA", ""),
+    "acesso_obs": "",
+    "regras": "Respeitar o silêncio e os horários definidos pelo condomínio.\n"
+              "Usar apenas a vaga de garagem indicada.\n"
+              "Não fumar dentro da casa.\n"
+              "Animais de estimação somente com autorização prévia.\n"
+              "Desligar ventiladores, luzes e ar-condicionado ao sair.",
+    "inventario": "Sala: sofás, painel com TV, mesa de jantar com 6 cadeiras.\n"
+                  "Cozinha: geladeira, fogão, micro-ondas, purificador de água, louças e panelas.\n"
+                  "Suítes: camas, armários e ar-condicionado.\n"
+                  "Varanda: rede.",
+    "cancelamento": "O cancelamento deverá ser comunicado por escrito. Com 30 dias ou mais de antecedência da entrada, "
+                    "o LOCADOR devolverá todo o valor pago. Entre 29 e 15 dias, devolverá 50% do valor pago. "
+                    "Com menos de 15 dias, o sinal ficará retido, salvo se as datas forem alugadas novamente.",
+    "caucao": "Não é exigida caução nesta locação.",
+}
+INTERNAS = {"contract_template", "wa_message_template", "assinatura_locador", "ical_token", "secret_key"}
+MSG_PADRAO = "Olá {nome}! Sua reserva de {check_in} a {check_out} está {status}. Valor: {valor}. Acompanhe por aqui: {link}"
+
+
+def cfg():
+    out = dict(PADRAO)
+    out.update({s.key: s.value or "" for s in Setting.query.all() if s.key in PADRAO})
+    return out
+
+
+def num(v, d=0.0):
+    if isinstance(v, (int, float)):
+        return float(v)
+    v = str(v or "").replace("R$", "").strip()
+    if "," in v:
+        v = v.replace(".", "").replace(",", ".")
     try:
-        dep_amount = float(dep_amount_str) if dep_amount_str else 0
+        n = float(v)
+        return n if abs(n) < 1e9 else d
     except ValueError:
-        dep_amount = 0
+        return d
 
+
+def dia(v):
     try:
-        dep_date = datetime.strptime(dep_date_str, "%Y-%m-%d").date() if dep_date_str else None
+        return date.fromisoformat(str(v)[:10])
     except ValueError:
-        dep_date = None
+        raise Erro("Data inválida.")
 
-    # Se houver valor e data, lança o depósito como parcela também
-    if dep_amount and dep_date:
-        p_dep = Payment(
-            booking_id=booking.id,
-            due_date=dep_date,
-            amount=dep_amount,
-            status="pago",        # depósito já efetuado
-            paid_date=dep_date,
-            note="Sinal / depósito inicial",
-        )
-        db.session.add(p_dep)
 
-    # ----- Demais parcelas -----
-    count_str = (request.form.get("installments_count") or "").strip()
-    try:
-        n = int(count_str)
-    except ValueError:
-        n = 0
+def br(d):
+    return d.strftime("%d/%m/%Y") if d else "-"
 
-    if n <= 0:
+
+def reais(v):
+    return "a combinar" if v is None else f"R$ {v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def fone_wa(p):
+    n = re.sub(r"\D", "", p or "")
+    return n if (p or "").strip().startswith("+") or len(n) > 11 else ("55" + n if n else "")
+
+
+class Erro(Exception):
+    pass
+
+
+@app.errorhandler(Erro)
+def _erro(e):
+    db.session.rollback()
+    return jsonify(erro=str(e)), 400
+
+
+# ================= INÍCIO E MIGRAÇÃO =================
+FOTOS_INICIAIS = [
+    ("fachada.jpg", "Fachada, com rede na varanda"), ("condominio.jpg", "Rua interna do condomínio"),
+    ("sala.jpg", "Sala de estar"), ("jantar.jpg", "Mesa de jantar para 6"),
+    ("suite.jpg", "Suíte principal"), ("suite2.jpg", "Suíte com ar-condicionado"),
+    ("banheiro.jpg", "Banheiro da suíte"), ("cozinha.jpg", "Cozinha equipada"),
+    ("jardim.jpg", "Jardins do condomínio"), ("entrada.jpg", "Entrada e escada"),
+]
+
+
+def modelo_padrao():
+    with open(os.path.join(AQUI, "contrato_padrao.txt"), encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def iniciar():
+    db.create_all()
+    insp = inspect(db.engine)
+    for t in db.metadata.sorted_tables:  # colunas novas em tabelas antigas
+        tem = {c["name"] for c in insp.get_columns(t.name)}
+        for c in t.columns:
+            if c.name not in tem:
+                tipo = c.type.compile(db.engine.dialect)
+                db.session.execute(text(f'ALTER TABLE "{t.name}" ADD COLUMN "{c.name}" {tipo}'))
+    db.session.commit()
+    for u in User.query.all():  # senha de fábrica do sistema antigo não pode ficar valendo
+        if check_password_hash(u.password_hash, "admin"):
+            senha = secrets.token_urlsafe(9)
+            u.password_hash = generate_password_hash(senha)
+            Setting.put("senha_provisoria", "1")
+            print(f"*** Primeiro acesso ao painel: usuário {u.username} / senha {senha} ***", flush=True)
+    if not User.query.first():
+        senha = os.getenv("ADMIN_PASSWORD") or secrets.token_urlsafe(9)
+        nome = os.getenv("ADMIN_USERNAME", "admin")
+        db.session.add(User(username=nome, name="Admin", password_hash=generate_password_hash(senha)))
+        if not os.getenv("ADMIN_PASSWORD"):
+            Setting.put("senha_provisoria", "1")
+            print(f"*** Primeiro acesso ao painel: usuário {nome} / senha {senha} ***", flush=True)
+    atual = Setting.get("contract_template")
+    if atual is None or (atual.startswith("CONTRATO DE LOCAÇÃO\n\nLOCADOR: {locador_nome}\nLOCATÁRIO: {nome} (CPF")
+                         and len(atual) < 520):  # modelo de exemplo antigo, nunca editado
+        Setting.put("contract_template", modelo_padrao())
+    if Setting.get("wa_message_template") is None:
+        Setting.put("wa_message_template", MSG_PADRAO)
+    for k in ("ical_token", "secret_key"):
+        if not Setting.get(k):
+            Setting.put(k, secrets.token_urlsafe(32 if k == "secret_key" else 18))
+    if not Setting.get("assinatura_locador"):
+        antiga = os.path.join(pasta_assinaturas(), "locador.png")
+        if os.path.isfile(antiga):
+            with open(antiga, "rb") as f:
+                Setting.put("assinatura_locador", base64.b64encode(f.read()).decode())
+    if not Photo.query.first():
+        for i, (f, leg) in enumerate(FOTOS_INICIAIS):
+            db.session.add(Photo(file=f, caption=leg, position=i, visible=True))
+    for b in Booking.query.filter(Booking.token.is_(None)).all():
+        b.token = secrets.token_urlsafe(18)
+        b.source = b.source or "direto"
+        antiga = os.path.join(pasta_assinaturas(), f"tenant_{b.id}.png")
+        if not b.signature and os.path.isfile(antiga):
+            with open(antiga, "rb") as f:
+                b.signature = base64.b64encode(f.read()).decode()
+            b.signed_at = datetime.fromtimestamp(os.path.getmtime(antiga), timezone.utc).replace(tzinfo=None)
+    db.session.commit()
+    app.secret_key = os.getenv("SECRET_KEY") or Setting.get("secret_key")
+
+
+# ================= DISPONIBILIDADE E PREÇO =================
+def ativa(b):
+    if b.status == "cancelada":
+        return False
+    return not (b.status == "pendente" and b.hold_until and b.hold_until < agora())
+
+
+def ocupados(sem_reserva=None, sem_feed=None):
+    """[(início, fim, origem, texto)], com fim = dia da saída (livre para nova entrada)."""
+    out = [(b.check_in, b.check_out, "reserva", b.guest.name) for b in Booking.query.all()
+           if b.id != sem_reserva and ativa(b)]
+    out += [(x.start, x.end, "bloqueio", x.note or "Bloqueado") for x in Block.query.all()]
+    nomes = {f.id: f.name for f in Feed.query.all()}
+    out += [(e.start, e.end, nomes.get(e.feed_id, "Calendário"), e.summary or "") for e in FeedEvent.query.all()
+            if e.feed_id != sem_feed]
+    return out
+
+
+def conflito(ci, co, sem_reserva=None):
+    for s, e, origem, txt in ocupados(sem_reserva):
+        if s < co and e > ci:
+            return f"{br(s)} a {br(e)} ({txt if origem in ('reserva', 'bloqueio') else origem})"
+
+
+def orcamento(ci, co):
+    c, tarifas = cfg(), Rate.query.all()
+    base, fds = num(c["diaria"]), num(c["diaria_fds"])
+    minimo, total, d, falta = int(num(c["min_noites"], 1)), 0.0, ci, False
+    while d < co:
+        # quando duas tarifas cobrem o dia, vale a de período mais curto
+        r = min((t for t in tarifas if t.start <= d <= t.end), key=lambda t: t.end - t.start, default=None)
+        v = r.nightly if r else (fds if fds and d.weekday() in (4, 5) else base)
+        if r and r.min_nights:
+            minimo = max(minimo, r.min_nights)
+        falta = falta or not v
+        total += v
+        d += timedelta(1)
+    limpeza = num(c["taxa_limpeza"])
+    return {"noites": (co - ci).days, "minimo": minimo, "diarias": round(total, 2), "limpeza": limpeza,
+            "total": None if falta else round(total + limpeza, 2)}
+
+
+def gerar_parcelas(b):
+    """Sinal hoje e saldo antes da entrada, conforme as configurações."""
+    if b.payments or not b.price_total:
         return
+    c = cfg()
+    sinal = b.deposit_amount or round(b.price_total * min(num(c["sinal_pct"]), 100) / 100, 2)
+    resto = round(b.price_total - sinal, 2)
+    if sinal > 0:
+        b.payments.append(Payment(due_date=hoje(), amount=sinal, status="pendente", note="Sinal"))
+    if resto > 0:
+        venc = max(hoje(), b.check_in - timedelta(int(num(c["saldo_dias"]))))
+        b.payments.append(Payment(due_date=venc, amount=resto, status="pendente", note="Saldo"))
+    b.deposit_amount = sinal
 
-    for i in range(1, n + 1):
-        due_str = (request.form.get(f"payment_due_{i}") or "").strip()
-        amount_str = (request.form.get(f"payment_amount_{i}") or "").replace(",", ".").strip()
-        note = (request.form.get(f"payment_note_{i}") or "").strip()
 
-        if not due_str or not amount_str:
-            continue
+# ================= CALENDÁRIOS EXTERNOS (iCal) =================
+DOMINIO = "casa-vila-dos-corais"
+
+
+def ler_ics(txt):
+    txt = re.sub(r"\r?\n[ \t]", "", txt)
+    if "BEGIN:VCALENDAR" not in txt:
+        raise Erro("O link não é de um calendário iCal.")
+    evs = []
+    for bloco in re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", txt, re.S):
+        def campo(n):
+            m = re.search(rf"^{n}(?:;[^:\r\n]*)?:(.*?)\s*$", bloco, re.M)
+            return m.group(1).strip() if m else ""
         try:
-            due_date = datetime.strptime(due_str, "%Y-%m-%d").date()
-            amount = float(amount_str)
+            ini = datetime.strptime(campo("DTSTART")[:8], "%Y%m%d").date()
         except ValueError:
             continue
+        try:
+            fim = datetime.strptime(campo("DTEND")[:8], "%Y%m%d").date()
+        except ValueError:
+            fim = ini + timedelta(1)
+        if campo("STATUS").upper() == "CANCELLED":
+            continue
+        evs.append((campo("UID")[:300], ini, max(fim, ini + timedelta(1)), campo("SUMMARY")[:300]))
+    return evs
 
-        p = Payment(
-            booking_id=booking.id,
-            due_date=due_date,
-            amount=amount,
-            note=note,
-        )
-        db.session.add(p)
+
+def url_segura(url):
+    p = urlparse(url)
+    if p.scheme != "https" or not p.hostname:
+        raise Erro("Use um link que comece com https://")
+    try:
+        ips = {i[4][0] for i in socket.getaddrinfo(p.hostname, 443)}
+    except OSError:
+        raise Erro("Endereço do calendário não encontrado.")
+    if any(not ipaddress.ip_address(i).is_global for i in ips):
+        raise Erro("Endereço do calendário não permitido.")
 
 
-# ===== LOGIN =====
+def baixar_ics(url):
+    for _ in range(4):
+        url_segura(url)
+        r = requests.get(url, timeout=15, allow_redirects=False, stream=True, headers={"User-Agent": "CasaDePraia/1.0"})
+        if r.is_redirect:
+            url = requests.compat.urljoin(url, r.headers["location"])
+            continue
+        if r.status_code != 200:
+            raise Erro(f"O calendário respondeu com erro {r.status_code}.")
+        corpo = r.raw.read(3_000_000, decode_content=True)
+        return corpo.decode("utf-8", "replace")
+    raise Erro("O link do calendário redireciona demais.")
+
+
+def sincronizar(feed):
+    if not feed.url:
+        return
+    try:
+        evs = ler_ics(baixar_ics(feed.url))
+        nossos = {(s, e) for s, e, _, _ in ocupados(sem_feed=feed.id)}
+        FeedEvent.query.filter_by(feed_id=feed.id).delete()
+        for uid, s, e, resumo in evs:
+            if e < hoje() - timedelta(60):
+                continue
+            # o outro site devolve as datas que nós mesmos mandamos: ignora esse eco
+            if DOMINIO in uid or ((s, e) in nossos and not resumo.lower().startswith("reserv")):
+                continue
+            db.session.add(FeedEvent(feed_id=feed.id, uid=uid, start=s, end=e, summary=resumo))
+        feed.last_ok, feed.error = agora(), None
+        db.session.commit()
+    except Exception as ex:  # mantém as datas da última leitura boa
+        db.session.rollback()
+        feed.error = (str(ex) if isinstance(ex, Erro) else "Não consegui abrir o calendário agora.")[:300]
+        db.session.commit()
+        app.logger.warning("Calendário %s: %s", feed.name, ex)
+
+
+def laco_sync():
+    while True:
+        try:
+            with app.app_context():
+                for f in Feed.query.all():
+                    sincronizar(f)
+                    db.session.commit()
+        except Exception as ex:
+            app.logger.warning("Sincronização: %s", ex)
+        time.sleep(20 * 60)
+
+
+_trava, _laco = threading.Lock(), []
+
+
+@app.before_request
+def ligar_sync():
+    if not _laco and not app.testing and not os.getenv("SEM_SYNC"):
+        with _trava:
+            if not _laco:
+                _laco.append(threading.Thread(target=laco_sync, daemon=True))
+                _laco[0].start()
+
+
+@app.get("/ical/<token>/<int:feed_id>.ics")
+def ical(token, feed_id):
+    if not secrets.compare_digest(token.encode(), (Setting.get("ical_token") or "").encode()):
+        abort(404)
+    li = ["BEGIN:VCALENDAR", "VERSION:2.0", f"PRODID:-//{DOMINIO}//PT-BR", "CALSCALE:GREGORIAN"]
+    carimbo = agora().strftime("%Y%m%dT%H%M%SZ")
+    for s, e in sorted({(s, e) for s, e, _, _ in ocupados(sem_feed=feed_id) if e >= hoje()}):
+        li += ["BEGIN:VEVENT", f"UID:{s:%Y%m%d}-{e:%Y%m%d}@{DOMINIO}", f"DTSTAMP:{carimbo}",
+               f"DTSTART;VALUE=DATE:{s:%Y%m%d}", f"DTEND;VALUE=DATE:{e:%Y%m%d}", "SUMMARY:Reservado", "END:VEVENT"]
+    return Response("\r\n".join(li + ["END:VCALENDAR", ""]), mimetype="text/calendar")
+
+
+# ================= CONTRATO E PDF =================
+MESES = "janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro".split()
+
+
+def lista(t):
+    return "\n".join("• " + x.strip() for x in (t or "").splitlines() if x.strip()) or "-"
+
+
+def texto_contrato(b):
+    if b.signed_text:
+        return b.signed_text
+    c, g = cfg(), b.guest
+    if b.payments:
+        parc = "\n".join(f"• {p.note or 'Parcela'}: {reais(p.amount)}, com vencimento em {br(p.due_date)}" for p in b.payments)
+    else:
+        parc = "• Conforme combinado entre as partes."
+    acomp = ", ".join(x.strip() for x in (g.companions or "").splitlines() if x.strip()) or "nenhum"
+    h = hoje()
+    v = dict(c, nome=g.name, cpf=g.cpf or "-", rg=g.rg or "-", endereco=g.address or "-", telefone=g.phone or "-",
+             email=g.email or "-", acompanhantes=acomp, check_in=br(b.check_in), check_out=br(b.check_out),
+             noites=(b.check_out - b.check_in).days, hospedes=b.people or c["max_hospedes"], valor=reais(b.price_total),
+             forma_pagamento=b.payment_method or "PIX", parcelas=parc, regras=lista(c["regras"]),
+             inventario=lista(c["inventario"]), data_contrato=br(h),
+             data_contrato_extenso=f"{h.day} de {MESES[h.month - 1]} de {h.year}",
+             pagamento="", pagamento_info=parc)
+    for k in ("locador_cpf", "pix_chave", "wifi_nome", "wifi_senha", "portaria_senha"):
+        v[k] = v[k] or "-"
+    return re.sub(r"\{(\w+)\}", lambda m: str(v[m[1]]) if m[1] in v else m[0], Setting.get("contract_template") or "")
+
+
+def montar_pdf(titulo, corpo, b=None, assinado=True):
+    from reportlab.lib.colors import HexColor
+    from reportlab.lib.enums import TA_JUSTIFY
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import cm
+    from reportlab.platypus import HRFlowable, Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table
+    from xml.sax.saxutils import escape
+    azul = HexColor("#1f3f8a")
+    P = lambda n, **k: ParagraphStyle(n, **{"fontName": "Helvetica", "fontSize": 10.5, "leading": 15, **k})
+    normal, item = P("n", alignment=TA_JUSTIFY, spaceAfter=6), P("i", leftIndent=12, spaceAfter=2)
+    h1 = P("h1", fontName="Helvetica-Bold", fontSize=16, leading=20, textColor=azul, spaceAfter=12)
+    h2 = P("h2", fontName="Helvetica-Bold", fontSize=10.5, textColor=azul, spaceBefore=8, spaceAfter=3, keepWithNext=1)
+    mini = P("m", fontSize=8, leading=11, textColor=HexColor("#555555"))
+    nome_casa = cfg()["site_nome"]
+    marca = hashlib.sha256(b.signed_text.encode()).hexdigest() if b and b.signed_text else ""
+
+    def rodape(cv, doc):
+        cv.saveState()
+        cv.setFillColor(azul)
+        cv.rect(0, A4[1] - .45 * cm, A4[0], .45 * cm, stroke=0, fill=1)
+        cv.setFillColor(HexColor("#555555"))
+        cv.setFont("Helvetica", 8)
+        cv.drawString(2 * cm, 1.1 * cm, nome_casa + (f"  |  Registro {marca[:24]}" if marca else ""))
+        cv.drawRightString(A4[0] - 2 * cm, 1.1 * cm, f"Página {doc.page}")
+        cv.restoreState()
+
+    def assinatura(quem):
+        img, nome, det = None, "", ""
+        if quem == "locador":
+            img, nome = Setting.get("assinatura_locador"), f"{cfg()['locador_nome']} (LOCADOR)"
+        elif b:
+            img, nome = (b.signature if assinado else None), f"{b.guest.name} (LOCATÁRIO)"
+            if b.signed_at and img:
+                t = b.signed_at.replace(tzinfo=timezone.utc).astimezone(SP)
+                det = f"Assinado eletronicamente em {t:%d/%m/%Y às %H:%M} (horário de Brasília)" + (f", IP {b.signed_ip}" if b.signed_ip else "")
+        fl = [Spacer(1, .4 * cm)]
+        try:
+            im = Image(io.BytesIO(base64.b64decode(img)))
+            k = min(6 * cm / im.imageWidth, 2 * cm / im.imageHeight)
+            im.drawWidth, im.drawHeight, im.hAlign = im.imageWidth * k, im.imageHeight * k, "LEFT"
+            fl.append(im)
+        except Exception:
+            fl.append(Spacer(1, 1.4 * cm))
+        fl += [HRFlowable(width=7.4 * cm, hAlign="LEFT", thickness=.7, color=HexColor("#222222")), Paragraph(escape(nome), normal)]
+        return fl + ([Paragraph(escape(det), mini)] if det else [])
+
+    fl, primeira = [], True
+    par = "{assinatura_locador}\n{assinatura_locatario}"
+    corpo = re.sub(r"\{assinatura_locador\}\s*\{assinatura_locatario\}", par.replace("\n", "|"), corpo)
+    for ln in corpo.splitlines():
+        s = ln.strip()
+        if s in ("{assinatura_locador}", "{assinatura_locatario}"):
+            fl.append(KeepTogether(assinatura(s[12:-1])))
+        elif s == par.replace("\n", "|"):  # as duas lado a lado
+            fl.append(Table([[assinatura("locador"), assinatura("locatario")]], colWidths=[8.5 * cm] * 2, hAlign="LEFT",
+                            style=[("VALIGN", (0, 0), (-1, -1), "BOTTOM" if not (b and b.signed_at) else "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+        elif not s:
+            fl.append(Spacer(1, 4))
+        elif primeira:
+            fl.append(Paragraph(escape(s), h1))
+            primeira = False
+        elif s.startswith("•"):
+            fl.append(Paragraph(escape(s), item))
+        elif re.match(r"CL[ÁA]USULA|Regras do Condom", s, re.I) or (s.isupper() and len(s) > 8):
+            fl.append(Paragraph(escape(s), h2))
+        else:
+            fl.append(Paragraph(escape(s), normal))
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=A4, title=titulo, leftMargin=2 * cm, rightMargin=2 * cm, topMargin=1.8 * cm,
+                      bottomMargin=2 * cm).build(fl, onFirstPage=rodape, onLaterPages=rodape)
+    buf.seek(0)
+    return buf
+
+
+def pdf_contrato(b):
+    return send_file(montar_pdf("Contrato de locação", texto_contrato(b), b), mimetype="application/pdf",
+                     download_name=f"contrato_reserva_{b.id}.pdf")
+
+
+# ================= SITE =================
+LIMITE = {}
+
+
+def limitar(chave, maximo, janela):
+    k, t = (chave, request.remote_addr), time.time()
+    LIMITE[k] = [x for x in LIMITE.get(k, []) if t - x < janela]
+    if len(LIMITE[k]) >= maximo:
+        raise Erro("Muitas tentativas. Espere alguns minutos e tente de novo.")
+    LIMITE[k].append(t)
+    if len(LIMITE) > 5000:
+        LIMITE.clear()
+
+
+def datas_ocupadas():
+    ini, faixas = hoje() - timedelta(1), []
+    for s, e in sorted((s, e) for s, e, _, _ in ocupados() if e > ini):
+        if faixas and s <= faixas[-1][1]:
+            faixas[-1][1] = max(faixas[-1][1], e)
+        else:
+            faixas.append([s, e])
+    return [[s.isoformat(), e.isoformat()] for s, e in faixas]
+
+
+def foto_url(p):
+    return url_for("static", filename="fotos/" + p.file) if p.file else url_for("foto", pid=p.id)
+
+
+def dados_site():
+    c = cfg()
+    pub = ("site_nome site_titulo site_texto whatsapp max_hospedes min_noites hora_entrada hora_saida diaria "
+           "diaria_fds taxa_limpeza sinal_pct regras").split()
+    return {"cfg": {k: c[k] for k in pub}, "ocupados": datas_ocupadas(), "hoje": hoje().isoformat(),
+            "tarifas": [linha_tarifa(r) for r in Rate.query.all()],
+            "fotos": [{"url": foto_url(p), "legenda": p.caption or ""} for p in
+                      Photo.query.filter_by(visible=True).order_by(Photo.position, Photo.id)]}
+
+
+@app.get("/")
+def index():
+    return render_template("site.html", d=dados_site(), c=cfg())
+
+
+@app.get("/foto/<int:pid>.jpg")
+def foto(pid):
+    p = db.get_or_404(Photo, pid)
+    if not p.data:
+        abort(404)
+    r = Response(p.data, mimetype="image/jpeg")
+    r.headers["Cache-Control"] = "public, max-age=604800"
+    return r
+
+
+@app.get("/api/disponibilidade")
+def api_disp():
+    return jsonify(ocupados=datas_ocupadas())
+
+
+def recebe():
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        raise Erro("Pedido inválido.")
+    return d
+
+
+def s_(d, k, n=200):
+    return str(d.get(k) or "").strip()[:n]
+
+
+_reserva = threading.Lock()
+
+
+@app.post("/api/pedido")
+def api_pedido():
+    d = recebe()
+    if s_(d, "site"):  # campo escondido: só robô preenche
+        return jsonify(ok=True, link="/")
+    limitar("pedido", 6, 3600)
+    c, nome, tel = cfg(), s_(d, "nome", 120), s_(d, "telefone", 50)
+    ci, co, pessoas = dia(d.get("entrada")), dia(d.get("saida")), int(num(d.get("hospedes"), 1))
+    if len(nome) < 3 or len(re.sub(r"\D", "", tel)) < 10:
+        raise Erro("Preencha seu nome e um telefone com DDD.")
+    if ci < hoje() or co <= ci or (co - ci).days > 90 or ci > hoje() + timedelta(730):
+        raise Erro("Escolha datas válidas, de até 90 noites.")
+    if not 1 <= pessoas <= int(num(c["max_hospedes"], 6)):
+        raise Erro(f"A casa recebe até {c['max_hospedes']} pessoas.")
+    q = orcamento(ci, co)
+    if q["noites"] < q["minimo"]:
+        raise Erro(f"Nessas datas o mínimo é de {q['minimo']} noites.")
+    with _reserva:
+        if conflito(ci, co):
+            raise Erro("Essas datas acabaram de ser reservadas. Escolha outras, por favor.")
+        g = Guest(name=nome, phone=tel, email=s_(d, "email", 120))
+        b = Booking(guest=g, check_in=ci, check_out=co, people=pessoas, price_total=q["total"], status="pendente",
+                    source="site", message=s_(d, "mensagem", 1000), payment_method="PIX", token=secrets.token_urlsafe(18),
+                    hold_until=agora() + timedelta(hours=num(c["segura_horas"], 24)))
+        db.session.add(b)
+        db.session.commit()
+    link = url_for("reserva", token=b.token, _external=True)
+    msg = (f"Olá! Fiz um pedido de reserva pelo site.\n{nome}, {br(ci)} a {br(co)}, {pessoas} pessoa(s)."
+           f"\nValor: {reais(b.price_total)}\n{link}")
+    whatsapp_api(c["whatsapp"], f"Novo pedido no site: {msg}")
+    wa = f"https://wa.me/{fone_wa(c['whatsapp'])}?text={urlq(msg)}" if c["whatsapp"] else ""
+    return jsonify(ok=True, link=link, whatsapp=wa, total=b.price_total)
+
+
+def whatsapp_api(para, texto):
+    """Envio automático pela API oficial da Meta. Só funciona com WHATSAPP_TOKEN configurado."""
+    tk, pid, n = os.getenv("WHATSAPP_TOKEN", "").strip(), os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip(), fone_wa(para)
+    if not (tk and pid and n):
+        return False
+    try:
+        r = requests.post(f"https://graph.facebook.com/{os.getenv('WHATSAPP_API_VERSION', 'v20.0')}/{pid}/messages", timeout=10,
+                          headers={"Authorization": f"Bearer {tk}"},
+                          json={"messaging_product": "whatsapp", "to": n, "type": "text", "text": {"body": texto}})
+        return r.ok
+    except requests.RequestException:
+        return False
+
+
+# ----- página do hóspede
+def da_reserva(token):
+    return Booking.query.filter_by(token=token).first_or_404()
+
+
+def cpf_ok(c):
+    n = [int(x) for x in re.sub(r"\D", "", c or "")]
+    if len(n) != 11 or len(set(n)) == 1:
+        return False
+    return all((sum(a * b for a, b in zip(n, range(t + 1, 1, -1))) * 10 % 11) % 10 == n[t] for t in (9, 10))
+
+
+@app.get("/reserva/<token>")
+def reserva(token):
+    b = da_reserva(token)
+    c = cfg()
+    perto = b.status == "confirmada" and b.signature and hoje() >= b.check_in - timedelta(3) and hoje() <= b.check_out
+    r = app.make_response(render_template(
+        "reserva.html", b=b, g=b.guest, c=c, br=br, reais=reais, ativa=ativa(b), perto=perto,
+        contrato=texto_contrato(b).replace("{assinatura_locador}", c["locador_nome"] + " (LOCADOR)").replace("{assinatura_locatario}", b.guest.name + " (LOCATÁRIO)"),
+        wa=f"https://wa.me/{fone_wa(c['whatsapp'])}" if c["whatsapp"] else ""))
+    r.headers["X-Robots-Tag"] = "noindex"
+    r.headers["Referrer-Policy"] = "no-referrer"
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+@app.post("/api/reserva/<token>/dados")
+def reserva_dados(token):
+    b, d = da_reserva(token), recebe()
+    if b.status != "confirmada" or b.signature:
+        raise Erro("Esta reserva não aceita mudanças agora.")
+    if not cpf_ok(s_(d, "cpf")):
+        raise Erro("Confira o CPF: o número não é válido.")
+    if len(s_(d, "endereco")) < 8:
+        raise Erro("Preencha seu endereço completo.")
+    g = b.guest
+    g.cpf, g.rg, g.address, g.companions = s_(d, "cpf", 20), s_(d, "rg", 30), s_(d, "endereco", 255), s_(d, "acompanhantes", 1500)
+    db.session.commit()
+    return jsonify(ok=True)
+
+
+@app.post("/api/reserva/<token>/assinar")
+def reserva_assinar(token):
+    b, d = da_reserva(token), recebe()
+    if b.status != "confirmada" or b.signature:
+        raise Erro("Este contrato não está disponível para assinatura.")
+    if not b.guest.cpf or not b.guest.address:
+        raise Erro("Preencha seus dados antes de assinar.")
+    if d.get("aceito") is not True:
+        raise Erro("Marque que você leu e concorda com o contrato.")
+    m = re.fullmatch(r"data:image/png;base64,([A-Za-z0-9+/=]{200,400000})", str(d.get("assinatura") or ""))
+    bruto = base64.b64decode(m[1]) if m else b""
+    if not bruto.startswith(b"\x89PNG"):
+        raise Erro("Faça sua assinatura no quadro.")
+    # guarda o texto exato que foi assinado
+    b.signed_text, b.signature = texto_contrato(b), m[1]
+    b.signed_at, b.signed_ip = agora(), request.remote_addr
+    db.session.commit()
+    return jsonify(ok=True)
+
+
+@app.get("/reserva/<token>/contrato.pdf")
+def reserva_pdf(token):
+    b = da_reserva(token)
+    if b.status != "confirmada":
+        abort(404)
+    return pdf_contrato(b)
+
+
+@app.route("/sign/<int:_id>")
+def assinatura_antiga(_id):
+    return "Este link de assinatura foi substituído. Peça o novo link ao proprietário.", 410
+
+
+# ================= ACESSO AO PAINEL =================
 login_manager = LoginManager(app)
 login_manager.login_view = "login"
 
+
 @login_manager.user_loader
-def load_user(uid): return User.query.get(int(uid))
-
-# ===== SEED =====
-def seed_admin_and_defaults():
-    username = os.getenv("ADMIN_USERNAME", "admin")
-    pwd = os.getenv("ADMIN_PASSWORD", "admin")
-    if not User.query.filter_by(username=username).first():
-        u = User(username=username, name="Admin", is_admin=True); u.set_password(pwd)
-        db.session.add(u); db.session.commit()
-        print(f"Admin criado: {username}/{pwd}")
-    if Setting.get("wa_message_template") is None:
-        Setting.set("wa_message_template",
-            "Olá {nome}! Sua reserva de {check_in} a {check_out} está {status}. Valor: {valor}.")
-    if Setting.get("contract_template") is None:
-        Setting.set("contract_template",
-            "CONTRATO DE LOCAÇÃO\n\n"
-            "LOCADOR: {locador_nome}\n"
-            "LOCATÁRIO: {nome} (CPF {cpf}, RG {rg})\n"
-            "Endereço do locatário: {endereco}\n"
-            "Acompanhantes: {acompanhantes}\n\n"
-            "Imóvel: {imovel}\n"
-            "Período: {check_in} a {check_out}\n"
-            "Valor: {valor}\n"
-            "Forma de pagamento: {forma_pagamento}\n"
-            "Chave PIX: {pix_chave}\n"
-            "Wi‑Fi: {wifi_nome} / Senha: {wifi_senha}\n"
-            "Senha de portaria: {portaria_senha}\n\n"
-            "Assinaturas:\n"
-            "{assinatura_locador}\n"
-            "{assinatura_locatario}"
-        )
-
-def init_db():
-    db.create_all(); seed_admin_and_defaults()
-    print("DB pronto em:", app.config["SQLALCHEMY_DATABASE_URI"])
-
-# Cria o banco automaticamente ao iniciar a aplicação (se ainda não existir)
-with app.app_context():
-    try:
-        init_db()
-    except Exception as e:
-        # Evita quebrar o app se o DB já existir ou der erro leve
-        print("Aviso ao inicializar o banco:", e)
-
-# ===== HELPERS =====
-def sanitize_phone_for_wa(phone:str):
-    if not phone: return ""
-    phone = phone.strip()
-    if phone.startswith("+"): return "+" + re.sub(r"\D","", phone[1:])
-    return re.sub(r"\D","", phone)
-
-def br_date(d:date): return d.strftime("%d/%m/%Y")
-def br_currency(v): 
-    if v is None: return "-"
-    return f"R$ {v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-
-def payment_summary(b: 'Booking'):
-    parts = []
-    if b.deposit_amount: parts.append(f"Sinal de {br_currency(b.deposit_amount)}")
-    if b.installments_count and b.installment_value:
-        parts.append(f"{b.installments_count} parcelas de {br_currency(b.installment_value)}")
-    text = " e ".join(parts) if parts else "-"
-    if b.installments_due:
-        text += f", com vencimentos em {b.installments_due}"
-    return text
+def carregar_usuario(uid):
+    u = db.session.get(User, int(uid.split(":")[0])) if uid.split(":")[0].isdigit() else None
+    return u if u and u.get_id() == uid else None
 
 
-
-def data_por_extenso(d):
-    meses = [
-        "janeiro","fevereiro","março","abril","maio","junho",
-        "julho","agosto","setembro","outubro","novembro","dezembro"
-    ]
-    return f"{d.day} de {meses[d.month-1]} de {d.year}"
-
-def render_contract_text(b: 'Booking'):
-    g = b.guest
-    tpl = Setting.get("contract_template") or ""
-    acomp = (g.companions or "").strip().replace("\r\n", "\n").replace("\r", "\n")
-    acomp_line = ", ".join([s.strip() for s in acomp.split("\n") if s.strip()]) or "-"
-    pay = payment_summary(b)
-
-    # Detalhamento de parcelas (número, data, valor)
-    parcelas_list = b.payments.order_by(Payment.due_date.asc()).all() if hasattr(b, "payments") else []
-    if parcelas_list:
-        linhas = []
-        for idx, p in enumerate(parcelas_list, start=1):
-            linhas.append(f"{idx}ª parcela: {br_date(p.due_date)} - {br_currency(p.amount)}")
-        parcelas_text = "\n".join(linhas)
-    else:
-        parcelas_text = ""
-
-    fields = dict(
-        locador_nome=os.getenv("LOCADOR_NOME", "Divalcir Tambalo"),
-        nome=g.name, cpf=g.cpf or "-", rg=g.rg or "-", endereco=g.address or "-",
-        acompanhantes=acomp_line,
-        imovel=os.getenv("IMOVEL_DESC","Casa de Praia — Bertioga"),
-        check_in=br_date(b.check_in), check_out=br_date(b.check_out),
-        valor=br_currency(b.price_total),
-        forma_pagamento=(b.payment_method or "-").capitalize(),
-        pix_chave=os.getenv("PIX_CHAVE","-"),
-        wifi_nome=os.getenv("WIFI_NOME","-"),
-        wifi_senha=os.getenv("WIFI_SENHA","-"),
-        portaria_senha=os.getenv("PORTARIA_SENHA","-"),
-        pagamento=("Pagamento: " + pay + "." if pay and pay != "-" else ""),
-        pagamento_info=(pay if pay and pay != "-" else ""),
-        parcelas=parcelas_text,
-        data_contrato=br_date(date.today()),
-        data_contrato_extenso=data_por_extenso(date.today()),
-        assinatura_locador="{assinatura_locador}",
-        assinatura_locatario="{assinatura_locatario}",
-    )
-    try:
-        body = tpl.format(**fields)
-    except KeyError as e:
-        body = tpl + f"\n\n[Aviso: Placeholder ausente no sistema: {{{{ {str(e)} }}}}]"
-    if ("{pagamento}" not in tpl and "{pagamento_info}" not in tpl) and pay and pay != "-":
-        body += "\n\nPagamento: " + pay + "."
-    return body
+@login_manager.unauthorized_handler
+def sem_acesso():
+    return (jsonify(erro="Sua sessão terminou. Entre de novo."), 401) if request.path.startswith("/api/") else redirect("/login")
 
 
-
-
-def save_contract_pdf(b: 'Booking'):
-    full_text = render_contract_text(b)
-    # separa contrato principal das regras do condomínio, se existirem
-    marker = "Regras do Condomínio"
-    if marker in full_text:
-        before, after = full_text.split(marker, 1)
-        contrato_text = before.rstrip()
-        regras_text = (marker + after).lstrip()
-    else:
-        contrato_text = full_text
-        regras_text = ""
-
-    directory = get_contract_dir()
-    fname = f"contrato_reserva_{b.id}.pdf"
-    path = os.path.join(directory, fname)
-
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=A4)
-    w, h = A4
-
-    # título
-    c.setTitle("Contrato de Locação")
-    c.setFont("Helvetica-Bold", 14)
-    c.drawString(2*cm, h-2*cm, "Contrato de Locação")
-
-    y = h - 3*cm
-    c.setFont("Helvetica", 10)
-
-    # página(s) do contrato principal (sem as regras do condomínio)
-    for para in contrato_text.split("\n"):
-        from textwrap import wrap
-        stripped = para.strip()
-
-        # marcadores de assinatura inline
-        if stripped in ("{assinatura_locador}", "{assinatura_locatario}"):
-            # se estiver muito baixo, quebra para nova página
-            needed = 3*cm
-            if y < needed + 2*cm:
-                c.showPage()
-                y = h - 3*cm
-                c.setFont("Helvetica", 10)
-
-            sig_dir = get_signature_dir()
-            if stripped == "{assinatura_locador}":
-                img_path = os.path.join(sig_dir, "locador.png")
-                x = 3*cm
-            else:
-                img_path = os.path.join(sig_dir, f"tenant_{b.id}.png")
-                # mesma posição horizontal da assinatura do locador
-                x = 3*cm
-
-            if os.path.isfile(img_path):
-                img_height = 2*cm
-                img_width = 5*cm
-                img_y = y
-                c.drawImage(ImageReader(img_path), x, img_y, width=img_width, height=img_height,
-                            preserveAspectRatio=True, mask='auto')
-
-                # mensagem de assinatura digital para o locatário
-                if stripped == "{assinatura_locatario}":
-                    try:
-                        ts = os.path.getmtime(img_path)
-                        signed_str = datetime.fromtimestamp(ts).strftime("%d/%m/%Y")
-                    except Exception:
-                        signed_str = date.today().strftime("%d/%m/%Y")
-                    c.setFont("Helvetica", 8)
-                    c.drawString(x, img_y - 0.4*cm, f"Assinado digitalmente em {signed_str}")
-                    c.setFont("Helvetica", 10)
-                    y = img_y - 1.2*cm
-                else:
-                    # move y para baixo da assinatura
-                    y = img_y - 1.0*cm
-
-            # não desenha o texto do marcador
-            continue
-
-        # parágrafo normal
-        lines = wrap(para, 95) or [""]
-        for ln in lines:
-            if y < 2*cm:
-                c.showPage()
-                y = h - 2*cm
-                c.setFont("Helvetica", 10)
-            c.drawString(2*cm, y, ln)
-            y -= 0.5*cm
-        y -= 0.2*cm
-
-    # se houver texto de regras do condomínio, jogamos para a próxima página
-    if regras_text:
-        c.showPage()
-        y = h - 3*cm
-        c.setFont("Helvetica", 10)
-        for para in regras_text.split("\n"):
-            from textwrap import wrap
-            lines = wrap(para, 95) or [""]
-            for ln in lines:
-                if y < 2*cm:
-                    c.showPage()
-                    y = h - 2*cm
-                    c.setFont("Helvetica", 10)
-                c.drawString(2*cm, y, ln)
-                y -= 0.5*cm
-            y -= 0.2*cm
-
-    c.save()
-    open(path, "wb").write(buf.getvalue())
-    return path
-
-def send_whatsapp(to_e164, text):
-    token = os.getenv("WHATSAPP_TOKEN","").strip()
-    phone_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID","").strip()
-    api_version = os.getenv("WHATSAPP_API_VERSION","v20.0").strip()
-    if not token or not phone_id:
-        app.logger.info(f"[SIMULADO] WhatsApp para {to_e164}: {text}")
-        return {"simulado": True}
-    url = f"https://graph.facebook.com/{api_version}/{phone_id}/messages"
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    payload = {"messaging_product":"whatsapp","to":to_e164,"type":"text","text":{"preview_url":False,"body":text}}
-    r = requests.post(url, headers=headers, json=payload, timeout=20)
-    return {"ok": 200 <= r.status_code < 300, "status": r.status_code, "resp": r.text}
-
-# ===== ROTAS =====
-@app.route("/login", methods=["GET","POST"])
+@app.route("/login", methods=["GET", "POST"])
 def login():
-    if request.method=="POST":
-        u = User.query.filter_by(username=request.form.get("username","").strip()).first()
-        if u and u.check_password(request.form.get("password","")):
-            login_user(u); flash("Bem-vindo!", "success"); return redirect(url_for("index"))
-        flash("Credenciais inválidas.", "error")
-    return render_template("login.html")
-
-@app.route("/logout")
-@login_required
-def logout():
-    logout_user(); flash("Você saiu.", "success"); return redirect(url_for("login"))
-
-@app.route("/")
-@login_required
-def index(): return render_template("index.html")
-
-# -------- Hóspedes
-@app.route("/guests")
-@login_required
-def guests_list():
-    q = request.args.get("q","").strip()
-    query = Guest.query
-    if q:
-        like = f"%{q}%"; query = query.filter(or_(Guest.name.ilike(like), Guest.phone.ilike(like), Guest.cpf.ilike(like)))
-    guests = query.order_by(Guest.created_at.desc()).limit(300).all()
-    return render_template("guests_list.html", guests=guests, q=q)
-
-@app.route("/guests/new", methods=["GET","POST"])
-@login_required
-def new_guest():
-    if request.method=="POST":
-        g = Guest(
-            name=request.form.get("name","").strip(),
-            phone=request.form.get("phone","").strip(),
-            email=request.form.get("email","").strip(),
-            note=request.form.get("note","").strip(),
-            cpf=request.form.get("cpf","").strip(),
-            rg=request.form.get("rg","").strip(),
-            address=request.form.get("address","").strip(),
-            companions=request.form.get("companions","").strip(),
-        )
-        if not g.name: flash("Nome é obrigatório.", "error"); return redirect(url_for("new_guest"))
-        db.session.add(g); db.session.commit(); flash("Hóspede cadastrado!", "success")
-        return redirect(url_for("guests_list"))
-    return render_template("guest_form.html", guest=None)
-
-@app.route("/guests/<int:guest_id>/edit", methods=["GET","POST"])
-@login_required
-def edit_guest(guest_id):
-    g = Guest.query.get_or_404(guest_id)
-    if request.method=="POST":
-        g.name=request.form.get("name","").strip()
-        g.phone=request.form.get("phone","").strip()
-        g.email=request.form.get("email","").strip()
-        g.note=request.form.get("note","").strip()
-        g.cpf=request.form.get("cpf","").strip()
-        g.rg=request.form.get("rg","").strip()
-        g.address=request.form.get("address","").strip()
-        g.companions=request.form.get("companions","").strip()
-        if not g.name: flash("Nome é obrigatório.", "error"); return redirect(url_for("edit_guest", guest_id=g.id))
-        db.session.commit(); flash("Hóspede atualizado!", "success")
-        return redirect(url_for("guests_list"))
-    return render_template("guest_form.html", guest=g)
-
-# -------- Reservas
-@app.route("/bookings")
-@login_required
-def bookings_list():
-    q = request.args.get("q","").strip(); status = request.args.get("status","").strip()
-    query = Booking.query.join(Guest)
-    if q:
-        like = f"%{q}%"; query = query.filter(or_(Guest.name.ilike(like), Guest.phone.ilike(like), Guest.cpf.ilike(like)))
-    if status: query = query.filter(Booking.status==status)
-    bookings = query.order_by(Booking.check_in.desc()).limit(500).all()
-    return render_template("bookings_list.html", bookings=bookings, q=q, status=status, br_currency=br_currency)
-
-def post_booking_hooks(b, uploaded_file=None):
-    # assinatura do locatário (opcional)
-    if uploaded_file and uploaded_file.filename:
-        fn = f"tenant_{b.id}.png"
-        path = os.path.join(get_signature_dir(), fn)
-        uploaded_file.stream.seek(0)
-        open(path, "wb").write(uploaded_file.read())
-        flash(f"Assinatura do locatário salva: {fn}", "success")
-    # contrato automático
-    if os.getenv("AUTO_CONTRACT_ON_CREATE","true").lower() in ("1","true","yes","y","on"):
-        rel = os.path.basename(save_contract_pdf(b))
-        flash(f"Contrato gerado: {rel}", "success")
-    # WhatsApp opcional
-    if os.getenv("AUTO_WHATSAPP_ON_CREATE","false").lower() in ("1","true","yes","y","on"):
-        to = sanitize_phone_for_wa(b.guest.phone or "")
-        if to.startswith("+"):
-            msg = Setting.get("wa_message_template") or ""
-            msg = msg.format(nome=b.guest.name, check_in=br_date(b.check_in), check_out=br_date(b.check_out), status=b.status, valor=br_currency(b.price_total))
-            send_whatsapp(to, msg)
-
-@app.route("/bookings/new", methods=["GET","POST"])
-@login_required
-def new_booking():
-    guests = Guest.query.order_by(Guest.name.asc()).all()
-    if request.method=="POST":
-        b = Booking(
-            guest_id=int(request.form.get("guest_id")),
-            check_in=datetime.strptime(request.form.get("check_in"), "%Y-%m-%d").date(),
-            check_out=datetime.strptime(request.form.get("check_out"), "%Y-%m-%d").date(),
-            status=request.form.get("status") or "pendente",
-            price_total=float(request.form.get("price_total")) if request.form.get("price_total") else None,
-            payment_method=request.form.get("payment_method","").strip(),
-            note=request.form.get("note","").strip(),
-            deposit_amount=float(request.form.get("deposit_amount")) if request.form.get("deposit_amount") else None,
-            installments_count=int(request.form.get("installments_count")) if request.form.get("installments_count") else None,
-            installment_value=float(request.form.get("installment_value")) if request.form.get("installment_value") else None,
-            installments_due=request.form.get("installments_due","").strip(),
-        )
-        db.session.add(b); db.session.commit()
-        save_payments_from_form(b)
-        db.session.commit()
-        post_booking_hooks(b, uploaded_file=request.files.get("tenant_signature"))
-        return redirect(url_for("bookings_list"))
-    return render_template("booking_form.html", booking=None, guests=guests, br_currency=br_currency, br_date=br_date, Payment=Payment, deposit_payment=None)
-
-@app.route("/bookings/<int:booking_id>/edit", methods=["GET","POST"])
-@login_required
-def edit_booking(booking_id):
-    b = Booking.query.get_or_404(booking_id); guests = Guest.query.order_by(Guest.name.asc()).all()
-    if request.method=="POST":
-        b.guest_id=int(request.form.get("guest_id"))
-        b.check_in=datetime.strptime(request.form.get("check_in"), "%Y-%m-%d").date()
-        b.check_out=datetime.strptime(request.form.get("check_out"), "%Y-%m-%d").date()
-        b.status=request.form.get("status") or "pendente"
-        b.price_total=float(request.form.get("price_total")) if request.form.get("price_total") else None
-        b.payment_method=request.form.get("payment_method","").strip()
-        b.note=request.form.get("note","").strip()
-        b.deposit_amount=float(request.form.get("deposit_amount")) if request.form.get("deposit_amount") else None
-        b.installments_count=int(request.form.get("installments_count")) if request.form.get("installments_count") else None
-        b.installment_value=float(request.form.get("installment_value")) if request.form.get("installment_value") else None
-        b.installments_due=request.form.get("installments_due","").strip()
-        save_payments_from_form(b)
-        db.session.commit()
-        post_booking_hooks(b, uploaded_file=request.files.get("tenant_signature"))
-        return redirect(url_for("bookings_list"))
-    # identifica, se existir, o pagamento referente ao sinal / depósito inicial
-    dep_payment = None
-    for p in b.payments:
-        if (p.note or "").lower().startswith("sinal"):
-            dep_payment = p
-            break
-    return render_template("booking_form.html", booking=b, guests=guests, br_currency=br_currency, br_date=br_date, Payment=Payment, deposit_payment=dep_payment)
-
-# Endpoint WhatsApp (corrigido)
-@app.route("/bookings/<int:booking_id>/whatsapp", methods=["POST"])
-@login_required
-def booking_whatsapp_send(booking_id):
-    b = Booking.query.get_or_404(booking_id)
-    to = sanitize_phone_for_wa(b.guest.phone or "")
-    msg = Setting.get("wa_message_template") or ""
-    msg = msg.format(nome=b.guest.name, check_in=br_date(b.check_in), check_out=br_date(b.check_out), status=b.status, valor=br_currency(b.price_total))
-    res = send_whatsapp(to, msg)
-    flash("Mensagem enviada (ou simulada)." if res.get("simulado") or res.get("ok") else "Falha ao enviar.", 
-         "success" if (res.get("simulado") or res.get("ok")) else "error")
-    return redirect(url_for("bookings_list"))
-
-# Contratos & exports
-@app.route("/contracts/<path:filename>")
-@login_required
-def contracts_download(filename):
-    return send_from_directory(get_contract_dir(), filename, as_attachment=True)
-
-@app.route("/guests/export.csv")
-@login_required
-def export_guests():
-    si = io.StringIO(); w = csv.writer(si)
-    w.writerow(["id","name","phone","email","cpf","rg","address","companions","note","created_at"])
-    for g in Guest.query.order_by(Guest.id.asc()).all():
-        w.writerow([g.id,g.name,g.phone or "",g.email or "",g.cpf or "",g.rg or "",g.address or "",(g.companions or "").replace("\n"," | "),g.note or "",g.created_at.isoformat()])
-    mem = io.BytesIO(si.getvalue().encode("utf-8-sig")); mem.seek(0)
-    return send_file(mem, mimetype="text/csv", as_attachment=True, download_name="guests.csv")
-
-@app.route("/bookings/export.csv")
-@login_required
-def export_bookings():
-    si = io.StringIO(); w = csv.writer(si)
-    w.writerow(["id","guest_name","guest_cpf","check_in","check_out","status","payment_method","price_total","deposit_amount","installments_count","installment_value","installments_due","note","created_at"])
-    for b in Booking.query.order_by(Booking.id.asc()).all():
-        w.writerow([b.id,b.guest.name,b.guest.cpf or "",b.check_in.isoformat(),b.check_out.isoformat(),b.status,b.payment_method or "",f"{b.price_total:.2f}" if b.price_total is not None else "",f"{b.deposit_amount:.2f}" if b.deposit_amount is not None else "",b.installments_count or "",f"{b.installment_value:.2f}" if b.installment_value is not None else "",b.installments_due or "",b.note or "",b.created_at.isoformat()])
-    mem = io.BytesIO(si.getvalue().encode("utf-8-sig")); mem.seek(0)
-    return send_file(mem, mimetype="text/csv", as_attachment=True, download_name="bookings.csv")
-
-@app.route("/bookings/<int:booking_id>/receipt.pdf")
-@login_required
-def booking_receipt(booking_id):
-    b = Booking.query.get_or_404(booking_id)
-    buf = io.BytesIO(); c = canvas.Canvas(buf, pagesize=A4); w,h=A4
-    def row(y,l,v): c.setFont("Helvetica-Bold",10); c.drawString(2*cm,y,l); c.setFont("Helvetica",10); c.drawString(7*cm,y,v)
-    c.setTitle("Recibo de Reserva"); c.setFont("Helvetica-Bold",16); c.drawString(2*cm,h-2*cm,"Recibo de Reserva")
-    y=h-3.2*cm; row(y,"Hóspede:", b.guest.name); y-=0.8*cm
-    row(y,"CPF:", b.guest.cpf or "-"); y-=0.8*cm
-    row(y,"Telefone:", b.guest.phone or "-"); y-=0.8*cm
-    row(y,"Período:", f"{br_date(b.check_in)} a {br_date(b.check_out)}"); y-=0.8*cm
-    row(y,"Status:", b.status.capitalize()); y-=0.8*cm
-    row(y,"Pagamento:", (b.payment_method or "-").capitalize()); y-=0.8*cm
-    row(y,"Valor total:", br_currency(b.price_total)); y-=0.8*cm
-    if b.deposit_amount or b.installments_count or b.installment_value or b.installments_due:
-        pay = payment_summary(b)
-        row(y,"Detalhes:", pay); y-=0.8*cm
-    # Assinaturas
-    sig_dir = get_signature_dir()
-    locador = os.path.join(sig_dir,"locador.png")
-    if os.path.isfile(locador):
-        c.drawImage(ImageReader(locador), 3*cm, 4.0*cm, width=5*cm, height=2*cm, preserveAspectRatio=True, mask='auto')
-    tenant_sig = os.path.join(sig_dir, f"tenant_{b.id}.png")
-    if os.path.isfile(tenant_sig):
-        c.drawImage(ImageReader(tenant_sig), 11*cm, 4.0*cm, width=5*cm, height=2*cm, preserveAspectRatio=True, mask='auto')
-    c.showPage(); c.save(); buf.seek(0)
-    return send_file(buf, mimetype="application/pdf", as_attachment=True, download_name=f"recibo_reserva_{b.id}.pdf")
-
-@app.route("/bookings/<int:booking_id>/contract.pdf")
-@login_required
-def booking_contract(booking_id):
-    b = Booking.query.get_or_404(booking_id)
-    # Usamos a mesma lógica de geração de PDF do save_contract_pdf,
-    # que respeita os marcadores {assinatura_locador} e {assinatura_locatario}
-    path = save_contract_pdf(b)
-    return send_file(path, mimetype="application/pdf", as_attachment=True, download_name=f"contrato_reserva_{b.id}.pdf")
-
-# -------- Configurações
-@app.route("/settings/contract-template", methods=["GET","POST"])
-@login_required
-def settings_contract_template():
-    curr = Setting.get("contract_template") or ""
-    if request.method=="POST":
-        tpl = request.form.get("template","").strip()
-        if not tpl: flash("Template não pode ficar vazio.", "error")
-        else: Setting.set("contract_template", tpl); flash("Template do contrato atualizado!", "success")
-        return redirect(url_for("settings_contract_template"))
-    return render_template("settings_contract_template.html", template=curr)
-
-@app.route("/settings/signatures", methods=["GET","POST"])
-@login_required
-def settings_signatures():
-    msg=None
-    if request.method=="POST":
-        f = request.files.get("locador_signature")
-        if f and f.filename:
-            path = os.path.join(get_signature_dir(), "locador.png")
-            f.stream.seek(0); open(path, "wb").write(f.read())
-            msg="Assinatura do locador atualizada!"
-    return render_template("settings_signatures.html", message=msg)
-
-
-
-
-
-# --- Assinatura pública do contrato (envio de imagem pelo hóspede)
-@app.route("/sign/<int:booking_id>", methods=["GET", "POST"])
-def public_sign(booking_id):
-    b = Booking.query.get_or_404(booking_id)
+    erro = ""
     if request.method == "POST":
-        # Primeiro tenta assinatura desenhada na tela (canvas)
-        data_url = (request.form.get("signature_data") or "").strip()
-        sig_bytes = None
-        if data_url:
-            try:
-                # esperado: data:image/png;base64,AAAA...
-                if "," in data_url:
-                    header, b64data = data_url.split(",", 1)
-                else:
-                    b64data = data_url
-                sig_bytes = base64.b64decode(b64data)
-            except Exception:
-                sig_bytes = None
-
-        if sig_bytes is None:
-            # fallback: upload de arquivo de imagem
-            f = request.files.get("signature")
-            if not f or not f.filename:
-                flash("Envie a sua assinatura (desenhada na tela ou como imagem).", "error")
-                return redirect(request.url)
-            if not allowed_image(f.filename):
-                flash("Envie um arquivo de imagem do tipo PNG ou JPG.", "error")
-                return redirect(request.url)
-            sig_bytes = f.read()
-
-        sig_dir = get_signature_dir()
-        os.makedirs(sig_dir, exist_ok=True)
-        filename = f"tenant_{b.id}.png"
-        path = os.path.join(sig_dir, filename)
-        with open(path, "wb") as fp:
-            fp.write(sig_bytes)
-
-        flash("Assinatura enviada com sucesso! Obrigado.", "success")
-        return render_template("sign_success.html", booking=b)
-
-    return render_template("sign_form.html", booking=b)
+        try:
+            limitar("login", 10, 900)
+            u = User.query.filter_by(username=request.form.get("usuario", "").strip()).first()
+            if u and check_password_hash(u.password_hash, request.form.get("senha", "")):
+                login_user(u, remember=bool(request.form.get("lembrar")))
+                return redirect("/painel")
+            erro = "Usuário ou senha incorretos."
+        except Erro as e:
+            erro = str(e)
+    return render_template("login.html", erro=erro, c=cfg())
 
 
+@app.get("/sair")
+def sair():
+    logout_user()
+    return redirect("/")
 
-# -------- Parcelas de reservas / Contas a receber
-@app.route("/bookings/<int:booking_id>/payments/new", methods=["POST"])
+
+@app.get("/painel")
 @login_required
-def booking_add_payment(booking_id):
-    b = Booking.query.get_or_404(booking_id)
-
-    due_str = (request.form.get("due_date") or "").strip()
-    amount_str = (request.form.get("amount") or "").replace(",", ".").strip()
-    note = (request.form.get("note") or "").strip()
-
-    if not due_str or not amount_str:
-        flash("Preencha data de vencimento e valor da parcela.", "error")
-        return redirect(url_for("edit_booking", booking_id=booking_id))
-
-    try:
-        due_date = datetime.strptime(due_str, "%Y-%m-%d").date()
-        amount = float(amount_str)
-    except ValueError:
-        flash("Data ou valor da parcela inválidos.", "error")
-        return redirect(url_for("edit_booking", booking_id=booking_id))
-
-    p = Payment(
-        booking_id=b.id,
-        due_date=due_date,
-        amount=amount,
-        note=note,
-    )
-    db.session.add(p)
-    db.session.commit()
-    flash("Parcela adicionada com sucesso.", "success")
-    return redirect(url_for("edit_booking", booking_id=booking_id))
+def painel():
+    return render_template("painel.html", c=cfg())
 
 
-@app.route("/payments/<int:payment_id>/toggle-paid", methods=["POST"])
-@login_required
-def payment_toggle_paid(payment_id):
-    p = Payment.query.get_or_404(payment_id)
+# ================= API DO PAINEL =================
+@app.before_request
+def protege_painel():
+    if request.path.startswith("/api/painel"):
+        if not current_user.is_authenticated:
+            return sem_acesso()
+        if request.method == "POST" and request.headers.get("X-Casa") != "1":
+            abort(403)
 
-    if p.status == "pago":
-        p.status = "pendente"
-        p.paid_date = None
+
+def iso(v):
+    return v.isoformat() if v else None
+
+
+def linha_tarifa(r):
+    return {"id": r.id, "nome": r.name or "", "inicio": iso(r.start), "fim": iso(r.end), "diaria": r.nightly, "minimo": r.min_nights}
+
+
+def estado():
+    raiz = request.url_root.rstrip("/")
+    tk = Setting.get("ical_token")
+    senha_fraca = Setting.get("senha_provisoria") == "1"
+    return {
+        "hoje": iso(hoje()), "usuario": current_user.username, "senhaFraca": senha_fraca,
+        "reservas": [{
+            "id": b.id, "hospede": b.guest_id, "entrada": iso(b.check_in), "saida": iso(b.check_out), "valor": b.price_total,
+            "status": b.status, "forma": b.payment_method or "", "obs": b.note or "", "origem": b.source or "direto",
+            "pessoas": b.people, "mensagem": b.message or "", "ativa": ativa(b), "assinada": iso(b.signed_at) if b.signature else None,
+            "link": f"{raiz}/reserva/{b.token}", "criada": iso(b.created_at)} for b in Booking.query.order_by(Booking.check_in)],
+        "hospedes": [{"id": g.id, "nome": g.name, "telefone": g.phone or "", "email": g.email or "", "cpf": g.cpf or "", "rg": g.rg or "",
+                      "endereco": g.address or "", "acompanhantes": g.companions or "", "obs": g.note or ""} for g in Guest.query.order_by(Guest.name)],
+        "pagamentos": [{"id": p.id, "reserva": p.booking_id, "vence": iso(p.due_date), "valor": p.amount, "pago": p.status == "pago",
+                        "pagoEm": iso(p.paid_date), "nota": p.note or ""} for p in Payment.query.order_by(Payment.due_date)],
+        "bloqueios": [{"id": x.id, "inicio": iso(x.start), "fim": iso(x.end), "nota": x.note or ""} for x in Block.query.order_by(Block.start)],
+        "tarifas": [linha_tarifa(r) for r in Rate.query.order_by(Rate.start)],
+        "calendarios": [{"id": f.id, "nome": f.name, "url": f.url or "", "ultima": iso(f.last_ok), "erro": f.error or "",
+                         "exportar": f"{raiz}/ical/{tk}/{f.id}.ics"} for f in Feed.query.order_by(Feed.id)],
+        "externos": [{"id": e.id, "calendario": e.feed_id, "inicio": iso(e.start), "fim": iso(e.end), "texto": e.summary or ""} for e in FeedEvent.query.order_by(FeedEvent.start)],
+        "fotos": [{"id": p.id, "url": foto_url(p), "legenda": p.caption or "", "visivel": bool(p.visible), "ordem": p.position} for p in Photo.query.order_by(Photo.position, Photo.id)],
+        "config": cfg(), "contrato": Setting.get("contract_template"), "contratoPadrao": modelo_padrao(),
+        "mensagem": Setting.get("wa_message_template"), "assinaturaLocador": bool(Setting.get("assinatura_locador")),
+    }
+
+
+@app.get("/api/painel/estado")
+def api_estado():
+    return jsonify(estado())
+
+
+def achar(M, d):
+    if d.get("id"):
+        o = db.session.get(M, int(d["id"]))
+        if not o:
+            raise Erro("Esse registro não existe mais. Atualize a página.")
+        return o
+    o = M()
+    db.session.add(o)
+    return o
+
+
+def periodo(d, a="inicio", z="fim", igual=False):
+    s, e = dia(d.get(a)), dia(d.get(z))
+    if e < s or (e == s and not igual):
+        raise Erro("A data final precisa ser depois da inicial.")
+    return s, e
+
+
+def salvar_reserva(d):
+    ci, co = periodo(d, "entrada", "saida")
+    status = d.get("status") if d.get("status") in ("pendente", "confirmada", "cancelada") else "pendente"
+    gid = d.get("hospede")
+    g = db.session.get(Guest, int(gid)) if gid else None
+    if not g:
+        if not s_(d, "nome"):
+            raise Erro("Informe o nome do hóspede.")
+        g = Guest(name=s_(d, "nome", 120), phone=s_(d, "telefone", 50))
+        db.session.add(g)
+        db.session.flush()
+    velha = db.session.get(Booking, int(d["id"])) if d.get("id") else None
+    if status != "cancelada":
+        c = conflito(ci, co, velha.id if velha else None)
+        if c:
+            raise Erro(f"Datas ocupadas: {c}.")
+    valor = None if d.get("valor") in (None, "") else num(d.get("valor"))
+    b = velha or Booking(token=secrets.token_urlsafe(18), source="direto")
+    if velha and b.signature and (b.check_in, b.check_out, b.price_total, b.guest_id) != (ci, co, valor, g.id):
+        # mudou o combinado: o contrato precisa de nova assinatura
+        b.signature = b.signed_text = b.signed_at = b.signed_ip = None
+    b.guest_id, b.check_in, b.check_out, b.price_total, b.status = g.id, ci, co, valor, status
+    b.payment_method, b.note = s_(d, "forma", 30) or "PIX", s_(d, "obs", 2000)
+    b.people = int(num(d.get("pessoas"))) or None
+    if status == "confirmada" or not velha:
+        b.hold_until = None
+    db.session.add(b)
+    db.session.flush()
+    if status == "confirmada":
+        gerar_parcelas(b)
+    return b
+
+
+@app.post("/api/painel/salvar/<col>")
+def api_salvar(col):
+    d, novo = recebe(), None
+    if col == "reservas":
+        with _reserva:
+            novo = salvar_reserva(d)
+            db.session.commit()
+    elif col == "hospedes":
+        if not s_(d, "nome"):
+            raise Erro("Informe o nome.")
+        novo = achar(Guest, d)
+        novo.name, novo.phone, novo.email, novo.cpf = s_(d, "nome", 120), s_(d, "telefone", 50), s_(d, "email", 120), s_(d, "cpf", 20)
+        novo.rg, novo.address, novo.companions, novo.note = s_(d, "rg", 30), s_(d, "endereco", 255), s_(d, "acompanhantes", 1500), s_(d, "obs", 2000)
+    elif col == "pagamentos":
+        if num(d.get("valor")) <= 0:
+            raise Erro("Informe o valor da parcela.")
+        novo = achar(Payment, d)
+        if not d.get("id"):
+            novo.booking_id = db.get_or_404(Booking, int(d.get("reserva") or 0)).id
+        novo.due_date, novo.amount, novo.note = dia(d.get("vence")), num(d.get("valor")), s_(d, "nota")
+        novo.status = "pago" if d.get("pago") else "pendente"
+        novo.paid_date = (dia(d["pagoEm"]) if d.get("pagoEm") else hoje()) if d.get("pago") else None
+    elif col == "bloqueios":
+        s, e = periodo(d)
+        novo = achar(Block, d)
+        novo.start, novo.end, novo.note = s, e, s_(d, "nota")
+    elif col == "tarifas":
+        s, e = periodo(d, igual=True)
+        if num(d.get("diaria")) <= 0:
+            raise Erro("Informe o valor da diária.")
+        novo = achar(Rate, d)
+        novo.name, novo.start, novo.end = s_(d, "nome", 80), s, e
+        novo.nightly, novo.min_nights = num(d.get("diaria")), int(num(d.get("minimo"))) or None
+    elif col == "calendarios":
+        url = re.sub(r"^webcal://", "https://", s_(d, "url", 2000))
+        if url and not url.startswith("https://"):
+            raise Erro("O link do calendário precisa começar com https://")
+        novo = achar(Feed, d)
+        mudou, novo.name, novo.url = novo.url != url, s_(d, "nome", 60) or "Calendário", url
+        db.session.commit()
+        if mudou:
+            FeedEvent.query.filter_by(feed_id=novo.id).delete()
+            novo.last_ok = novo.error = None
+            db.session.commit()
+            sincronizar(novo)
+    elif col == "fotos":
+        novo = achar(Photo, d) if d.get("id") else None
+        if not novo:
+            raise Erro("Foto não encontrada.")
+        novo.caption, novo.visible, novo.position = s_(d, "legenda", 160), bool(d.get("visivel")), int(num(d.get("ordem")))
+    elif col == "config":
+        for k, v in d.items():
+            if k in PADRAO:
+                Setting.put(k, str(v if v is not None else "").strip()[:6000])
+        if s_(d, "contrato", 60000):
+            Setting.put("contract_template", s_(d, "contrato", 60000))
+        if s_(d, "mensagem", 3000):
+            Setting.put("wa_message_template", s_(d, "mensagem", 3000))
     else:
-        p.status = "pago"
-        p.paid_date = date.today()
-
+        abort(404)
     db.session.commit()
-    flash("Status do pagamento atualizado.", "success")
-
-    ref = request.referrer or url_for("edit_booking", booking_id=p.booking_id)
-    return redirect(ref)
+    return jsonify(estado=estado(), id=getattr(novo, "id", None))
 
 
-@app.route("/reports/receivables")
+TABELAS = {"reservas": Booking, "hospedes": Guest, "pagamentos": Payment, "bloqueios": Block, "tarifas": Rate,
+           "calendarios": Feed, "fotos": Photo}
+
+
+@app.post("/api/painel/excluir/<col>/<int:i>")
+def api_excluir(col, i):
+    o = db.get_or_404(TABELAS.get(col) or abort(404), i)
+    if col == "hospedes" and o.bookings:
+        raise Erro("Esse hóspede tem reservas. Exclua as reservas primeiro.")
+    if col == "calendarios":
+        FeedEvent.query.filter_by(feed_id=i).delete()
+    db.session.delete(o)
+    db.session.commit()
+    return jsonify(estado=estado())
+
+
+@app.post("/api/painel/sincronizar")
+def api_sync():
+    for f in Feed.query.all():
+        sincronizar(f)
+    return jsonify(estado=estado())
+
+
+@app.get("/api/painel/contrato/<int:i>")
+def api_contrato(i):
+    return jsonify(texto=texto_contrato(db.get_or_404(Booking, i)))
+
+
+@app.post("/api/painel/arquivo/<tipo>")
+def api_arquivo(tipo):
+    from PIL import Image, ImageOps
+    f = request.files.get("arquivo")
+    if not f:
+        raise Erro("Escolha uma imagem.")
+    try:
+        im = ImageOps.exif_transpose(Image.open(f.stream))
+        im.load()
+    except Exception:
+        raise Erro("Esse arquivo não é uma imagem que eu consiga abrir. Use JPG ou PNG.")
+    buf = io.BytesIO()
+    if tipo == "foto":
+        im = im.convert("RGB")
+        im.thumbnail((1800, 1800))
+        im.save(buf, "JPEG", quality=84, progressive=True)  # também remove o GPS da foto
+        ult = db.session.query(db.func.max(Photo.position)).scalar() or 0
+        db.session.add(Photo(data=buf.getvalue(), caption="", position=ult + 1, visible=True))
+    elif tipo == "assinatura":
+        im = im.convert("RGBA")
+        im.thumbnail((900, 400))
+        im.save(buf, "PNG")
+        Setting.put("assinatura_locador", base64.b64encode(buf.getvalue()).decode())
+    else:
+        abort(404)
+    db.session.commit()
+    return jsonify(estado=estado())
+
+
+@app.post("/api/painel/senha")
+def api_senha():
+    d = recebe()
+    if not check_password_hash(current_user.password_hash, str(d.get("atual") or "")):
+        raise Erro("A senha atual não confere.")
+    if len(str(d.get("nova") or "")) < 8:
+        raise Erro("A nova senha precisa de pelo menos 8 caracteres.")
+    current_user.password_hash = generate_password_hash(str(d["nova"]))
+    Setting.put("senha_provisoria", "")
+    db.session.commit()
+    login_user(current_user._get_current_object())
+    return jsonify(estado=estado())
+
+
+@app.get("/painel/contrato/<int:i>.pdf")
 @login_required
-def receivables_report():
-    status = request.args.get("status", "pendente")
-    start_str = (request.args.get("start_date") or "").strip()
-    end_str = (request.args.get("end_date") or "").strip()
+def painel_contrato(i):
+    return pdf_contrato(db.get_or_404(Booking, i))
 
-    query = Payment.query.join(Booking).join(Guest)
 
-    if status != "todos":
-        query = query.filter(Payment.status == status)
-
-    # filtros por período (data de vencimento)
-    if start_str:
-        try:
-            start_date = datetime.strptime(start_str, "%Y-%m-%d").date()
-            query = query.filter(Payment.due_date >= start_date)
-        except ValueError:
-            start_date = None
-    if end_str:
-        try:
-            end_date = datetime.strptime(end_str, "%Y-%m-%d").date()
-            query = query.filter(Payment.due_date <= end_date)
-        except ValueError:
-            end_date = None
-
-    payments = query.order_by(Payment.due_date.asc()).all()
-    total = sum((p.amount or 0) for p in payments)
-
-    return render_template(
-        "receivables_report.html",
-        payments=payments,
-        total=total,
-        status=status,
-        start_date=start_str,
-        end_date=end_str,
-        br_currency=br_currency,
-        br_date=br_date,
-        today=date.today(),
-    )
-
-# -------- API calendário e saúde
-@app.route("/api/events")
+@app.get("/painel/recibo/<int:i>.pdf")
 @login_required
-def api_events():
-    from datetime import datetime as dt
-    start = request.args.get("start"); end = request.args.get("end")
-    q = Booking.query
-    if start and end:
-        s = dt.fromisoformat(start.replace("Z","")).date()
-        e = dt.fromisoformat(end.replace("Z","")).date()
-        q = q.filter(Booking.check_in < e, Booking.check_out > s)
-    events = []
-    for b in q.all():
-        color = {"confirmada":"#3a87ad","pendente":"#f6c453","cancelada":"#999999"}.get(b.status)
-        events.append({"id":b.id,"title":f"{b.guest.name} ({b.status})","start":b.check_in.isoformat(),"end":b.check_out.isoformat(),"url":url_for("edit_booking", booking_id=b.id),"color":color})
-    return jsonify(events)
+def painel_recibo(i):
+    b = db.get_or_404(Booking, i)
+    pagos = [p for p in b.payments if p.status == "pago"]
+    t = [f"Recibo da reserva nº {b.id}", "",
+         f"Recebi de {b.guest.name}, CPF {b.guest.cpf or '-'}, a quantia de {reais(sum(p.amount for p in pagos))}, referente à locação "
+         f"por temporada do imóvel {cfg()['imovel']}, de {br(b.check_in)} a {br(b.check_out)}.", "", "PAGAMENTOS RECEBIDOS"]
+    t += [f"• {p.note or 'Parcela'}: {reais(p.amount)}, em {br(p.paid_date)}" for p in pagos] or ["• Nenhum pagamento registrado."]
+    aberto = sum(p.amount for p in b.payments if p.status != "pago")
+    t += ["", f"Valor total da reserva: {reais(b.price_total)}. Saldo em aberto: {reais(aberto)}.", "", f"Bertioga, {br(hoje())}.", "{assinatura_locador}"]
+    return send_file(montar_pdf("Recibo", "\n".join(t), None), mimetype="application/pdf", download_name=f"recibo_reserva_{b.id}.pdf")
 
-@app.route("/calendar")
+
+def celula(v):  # evita que a planilha execute texto digitado por hóspede
+    v = "" if v is None else str(v)
+    return "'" + v if v[:1] in "=+-@\t" and v else v
+
+
+@app.get("/painel/exportar/<col>.csv")
 @login_required
-def calendar_view(): return render_template("calendar.html")
+def exportar(col):
+    e = estado()
+    if col not in ("reservas", "hospedes", "pagamentos"):
+        abort(404)
+    nomes, reserva_ = {g["id"]: g["nome"] for g in e["hospedes"]}, {b["id"]: b for b in e["reservas"]}
+    si = io.StringIO()
+    w = csv.writer(si, delimiter=";")
+    if col == "reservas":
+        w.writerow(["nº", "hóspede", "entrada", "saída", "status", "origem", "valor"])
+        w.writerows([celula(x) for x in (b["id"], nomes[b["hospede"]], b["entrada"], b["saida"], b["status"], b["origem"], b["valor"])] for b in e["reservas"])
+    elif col == "hospedes":
+        w.writerow(["nome", "telefone", "e-mail", "cpf", "rg", "endereço"])
+        w.writerows([celula(g[k]) for k in ("nome", "telefone", "email", "cpf", "rg", "endereco")] for g in e["hospedes"])
+    else:
+        w.writerow(["vencimento", "hóspede", "descrição", "valor", "pago", "pago em"])
+        w.writerows([celula(x) for x in (p["vence"], nomes[reserva_[p["reserva"]]["hospede"]], p["nota"], p["valor"], "sim" if p["pago"] else "não", p["pagoEm"])] for p in e["pagamentos"])
+    return Response("\ufeff" + si.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename={col}.csv"})
 
-@app.route("/healthz")
-def healthz(): return {"ok":True}
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+
+with app.app_context():
+    iniciar()
 
 if __name__ == "__main__":
-    import sys
-    if len(sys.argv)>1 and sys.argv[1]=="init-db":
-        with app.app_context():
-            db.create_all(); seed_admin_and_defaults()
-            print("Inicializado em", app.config["SQLALCHEMY_DATABASE_URI"])
-    else:
-        app.run(debug=True)
+    app.run(debug=False, port=int(os.getenv("PORT", 5000)))
