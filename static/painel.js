@@ -135,7 +135,7 @@ function iniciarPainel(api, op = {}) {
     },
     ajustes() {
       return cabe('Ajustes') + formC([['pix_chave', 'Chave PIX'], ['pix_nome', 'Nome de quem recebe']], 'Recebimento')
-        + formC([['wifi_nome', 'Nome do Wi-Fi'], ['wifi_senha', 'Senha do Wi-Fi'], ['portaria_senha', 'Senha da portaria ou da porta'], ['acesso_obs', 'Instruções de chegada', '', 2]], 'Dados de acesso', 'O hóspede só vê estes dados no link dele, com o contrato assinado e a partir de 3 dias antes da entrada.')
+        + formC([['wifi_nome', 'Nome do Wi-Fi'], ['wifi_senha', 'Senha do Wi-Fi'], ['portaria_senha', 'Senha da portaria ou da porta'], ['acesso_obs', 'Instruções de chegada', '', 2]], 'Dados de acesso', 'O Wi-Fi sai no contrato. A senha da portaria e as instruções aparecem só no link do hóspede, com o contrato assinado e a partir de 3 dias antes da entrada, a não ser que você use {portaria_senha} no texto do contrato.')
         + `<section class="cx"><h2>Mensagem de WhatsApp</h2><textarea id="mg" aria-label="Mensagem de WhatsApp">${esc(S.mensagem)}</textarea><p style="margin:6px 0 12px">Pode usar {nome}, {check_in}, {check_out}, {status}, {valor} e {link}.</p><button class="bt cheio" data-mg>Salvar mensagem</button></section>`
         + (op.demo ? '' : '<section class="cx"><h2>Trocar senha</h2><form id="fs" class="campos solta"><label>Senha atual<input type="password" name="atual" autocomplete="current-password" required></label><label>Nova senha<input type="password" name="nova" minlength="8" autocomplete="new-password" required></label><div class="todo"><button class="bt cheio">Trocar senha</button></div></form></section>');
     },
