@@ -386,6 +386,34 @@ def ligar_campos(t):
     return t
 
 
+RE_ASSINA = re.compile(r"(\{assinatura_(?:locador|locatario)\})[ \t]*(?:\s*\n[ \t]*_{5,}[ \t]*(?=\n|$))"
+                       r"(?:\s*\n[^\n]{0,120}[–—-][ \t]*(?:locador|locat[áa]ri[oa])(?:\(a\))?[ \t.]*(?=\n|$))?", re.I)
+
+
+def ligar_frases(t):
+    """PIX, Wi-Fi e senha da casa escritos no meio das cláusulas passam a vir de Ajustes.
+    Devolve o texto novo e a senha da casa que estava escrita nele."""
+    porta, out = "", []
+    t = re.sub(r"PAGAMENTO E INTERNET\n(?:Chave PIX: [^\n]*\n?)?(?:Wi-Fi: [^\n]*\n?)?\n*", "", t.replace("\r\n", "\n"))
+    for ln in t.split("\n"):
+        if re.search(r"wi.?fi", ln, re.I) and not ("{wifi_nome}" in ln and "{wifi_senha}" in ln):
+            novo = re.sub(r"(rede\s*:\s*)[^|/;]+?(\s*[|/;,–-]\s*senha\s*:\s*)\S+", r"\1{wifi_nome}\2{wifi_senha}", ln, flags=re.I)
+            if novo == ln:
+                novo = re.sub(r"^([^:]*wi.?fi[^:]*:\s*)[^|/;]+?(\s*[|/;,–-]\s*senha\s*:\s*)\S+", r"\1{wifi_nome}\2{wifi_senha}", ln, flags=re.I)
+            ln = novo
+        elif re.search(r"\bpix\b", ln, re.I) and "{pix" not in ln:
+            ln = re.sub(r"(\bpix\b\s*)\([^)]{5,80}\)(\s*,?\s*em nome de\s+)[^,:;.{]{3,60}?(?:\s*,?\s*(?:no|na|do)\s+banco\s+[^,:;.]{2,30}?)?(?=\s*(?:[,:;.]|$))",
+                        r"\1({pix_chave})\2{pix_nome}", ln, flags=re.I)
+        else:
+            m = re.match(r"^(.*\bsenha\s+(?:para entrar|d[aeo] (?:porta|portaria|entrada|port[ãa]o|casa|im[óo]vel))[^:]{0,40}:\s*)([^\s{]\S{2,20})\s*$", ln, re.I)
+            if m:
+                ln, porta = m[1] + "{portaria_senha}", m[2]
+        out.append(ln)
+    t = "\n".join(out)
+    t = re.sub(r"R\$\s*\{valor\}", "{valor}", t).replace("{valor} ,", "{valor},")
+    return ligar_campos(RE_ASSINA.sub(r"\1", t)), porta
+
+
 def iniciar():
     db.create_all()
     insp = inspect(db.engine)
@@ -421,6 +449,15 @@ def iniciar():
             Setting.put("contract_template_anterior", atual)
             Setting.put("contract_template", novo)
         Setting.put("contrato_campos_v2", "1")
+    if not Setting.get("contrato_campos_v3"):
+        atual = Setting.get("contract_template") or ""
+        novo, porta = ligar_frases(atual)
+        if novo != atual:
+            Setting.put("contract_template_anterior_v3", atual)
+            Setting.put("contract_template", novo)
+        if porta and not cfg()["portaria_senha"]:
+            Setting.put("portaria_senha", porta)
+        Setting.put("contrato_campos_v3", "1")
     if Setting.get("wa_message_template") is None:
         Setting.put("wa_message_template", MSG_PADRAO)
     if not Setting.get("capacidade_7"):  # corrige uma vez o número inicial, se já estava salvo no painel
@@ -635,7 +672,7 @@ def texto_contrato(b):
         parc = "\n".join(f"• {p.note or 'Parcela'}: {reais(p.amount)}, com vencimento em {br(p.due_date)}" for p in b.payments)
     else:
         parc = "• Conforme combinado entre as partes."
-    acomp = ", ".join(x.strip() for x in (g.companions or "").splitlines() if x.strip()) or "nenhum"
+    acomp = ", ".join(x.strip(" -–,") for x in (g.companions or "").splitlines() if x.strip(" -–,")) or "nenhum"
     h = hoje()
     v = dict(c, nome=g.name, cpf=g.cpf or "-", rg=g.rg or "-", endereco=g.address or "-", telefone=g.phone or "-",
              email=g.email or "-", acompanhantes=acomp, check_in=br(b.check_in), check_out=br(b.check_out),
@@ -648,7 +685,9 @@ def texto_contrato(b):
         v[k] = v[k] or "-"
     v["pix"] = v["pix_chave"] + (f", em nome de {c['pix_nome']}" if c["pix_nome"] and c["pix_chave"] else "")
     v["pix_nome"] = c["pix_nome"] or c["locador_nome"]
-    return re.sub(r"\{(\w+)\}", lambda m: str(v[m[1]]) if m[1] in v else m[0], Setting.get("contract_template") or "")
+    t = RE_ASSINA.sub(r"\1", Setting.get("contract_template") or "")
+    t = re.sub(r"\{(\w+)\}", lambda m: str(v[m[1]]) if m[1] in v else m[0], t)
+    return re.sub(r"\b(Rua|Avenida|Av\.) \1(?=\s)", r"\1", t.replace("R$ R$", "R$"))
 
 
 def desfazer_assinatura(b):
@@ -709,6 +748,7 @@ def montar_pdf(titulo, corpo, b=None, assinado=True):
 
     fl, primeira = [], True
     par = "{assinatura_locador}\n{assinatura_locatario}"
+    corpo = RE_ASSINA.sub(r"\1", corpo)
     corpo = re.sub(r"\{assinatura_locador\}\s*\{assinatura_locatario\}", par.replace("\n", "|"), corpo)
     for ln in corpo.splitlines():
         s = ln.strip()
