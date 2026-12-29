@@ -14,7 +14,7 @@ A locação tem início em {check_in}, a partir das {hora_entrada}, e término e
 CLÁUSULA 3ª – DO VALOR E DO PAGAMENTO
 O valor total da locação é de {valor}, a ser pago por {forma_pagamento}, conforme abaixo:
 {parcelas}
-Chave PIX para pagamento: {pix_chave}. A reserva somente se considera garantida após a compensação do sinal.
+Chave PIX para pagamento: {pix}. A reserva somente se considera garantida após a compensação do sinal.
 
 CLÁUSULA 4ª – DOS OCUPANTES
 O imóvel será ocupado por até {hospedes} pessoa(s). Acompanhantes informados: {acompanhantes}. A entrada de pessoas além desse número depende de autorização prévia e escrita do LOCADOR.
@@ -35,6 +35,7 @@ O LOCATÁRIO e seus acompanhantes se comprometem a cumprir o regulamento do cond
 CLÁUSULA 9ª – DOS MÓVEIS E UTENSÍLIOS
 Integram a locação, no estado em que se encontram:
 {inventario}
+Internet Wi-Fi disponível na casa: rede {wifi_nome}, senha {wifi_senha}.
 Qualquer divergência deverá ser comunicada ao LOCADOR nas primeiras 24 horas da estadia.
 
 CLÁUSULA 10ª – DOS DADOS PESSOAIS

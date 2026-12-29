@@ -3,7 +3,7 @@
 Tem banco próprio (casa.db). No primeiro início, copia hóspedes, reservas e
 pagamentos do sistema antigo (app.db), que fica guardado sem nenhuma mudança.
 """
-import base64, csv, hashlib, io, ipaddress, os, re, secrets, socket, sqlite3, threading, time
+import base64, csv, hashlib, io, ipaddress, json, os, re, secrets, socket, sqlite3, threading, time
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote as urlq, urlparse
 from zoneinfo import ZoneInfo
@@ -173,6 +173,7 @@ class Booking(db.Model):
     signed_at = C(DtT)
     signed_ip = C(Str(60))
     signed_text = C(Txt)
+    signed_history = C(Txt)  # contratos assinados que foram refeitos (JSON)
     payments = db.relationship("Payment", backref="booking", lazy=True, cascade="all, delete-orphan",
                                order_by="Payment.due_date")
 
@@ -350,6 +351,41 @@ def modelo_padrao():
         return f.read().strip()
 
 
+BLOCO_DADOS = "PAGAMENTO E INTERNET\nChave PIX: {pix}\nWi-Fi: {wifi_nome} / Senha: {wifi_senha}"
+
+
+def ligar_campos(t):
+    """Troca PIX e Wi-Fi escritos à mão no contrato pelos campos que vêm de Ajustes."""
+    env = {k: (os.getenv(k) or "").strip() for k in ("PIX_CHAVE", "WIFI_NOME", "WIFI_SENHA")}
+    if "{pix_nome}" not in t:
+        t = t.replace("{pix_chave}", "{pix}")
+    out = []
+    for ln in t.replace("\r\n", "\n").split("\n"):
+        wifi, pix = re.search(r"wi.?fi", ln, re.I), re.search(r"\bpix\b", ln, re.I)
+        if wifi and "{wifi_" not in ln:
+            for k, campo in (("WIFI_SENHA", "{wifi_senha}"), ("WIFI_NOME", "{wifi_nome}")):
+                if len(env[k]) > 3:
+                    ln = ln.replace(env[k], campo)
+            m = re.match(r"^([^:]{0,40}):\s*(\S.{0,80})$", ln)
+            if "{wifi_" not in ln and m and re.search(r"wi.?fi", m[1], re.I):
+                ln = m[1] + (": {wifi_senha}" if re.search("senha", m[1], re.I) else
+                             ": {wifi_nome} / Senha: {wifi_senha}" if re.search("senha", m[2], re.I) else ": {wifi_nome}")
+        elif pix and "{pix" not in ln:
+            if len(env["PIX_CHAVE"]) > 4:
+                ln = ln.replace(env["PIX_CHAVE"], "{pix}")
+            m = re.match(r"^([^:]{0,40}):\s*(\S.{0,90})$", ln)
+            if "{pix" not in ln and m and re.search(r"chave|^\W*pix\W*$", m[1], re.I) and re.search(r"\bpix\b", m[1], re.I):
+                ln = m[1] + ": {pix}"
+        out.append(ln)
+    t = "\n".join(out)
+    falta = [x for x, ok in zip(BLOCO_DADOS.split("\n")[1:], ("{pix" in t, "{wifi_nome}" in t and "{wifi_senha}" in t)) if not ok]
+    if falta:
+        bloco = "\n".join(["PAGAMENTO E INTERNET"] + falta) + "\n\n"
+        i = t.find("{assinatura_loca")
+        t = t[:i] + bloco + t[i:] if i >= 0 else t.rstrip() + "\n\n" + bloco.rstrip()
+    return t
+
+
 def iniciar():
     db.create_all()
     insp = inspect(db.engine)
@@ -377,6 +413,14 @@ def iniciar():
     if atual is None or (atual.startswith("CONTRATO DE LOCAÇÃO\n\nLOCADOR: {locador_nome}\nLOCATÁRIO: {nome} (CPF")
                          and len(atual) < 520):  # modelo de exemplo antigo, nunca editado
         Setting.put("contract_template", modelo_padrao())
+    if not Setting.get("contrato_campos_v2"):
+        atual = Setting.get("contract_template") or ""
+        igual = hashlib.sha256(" ".join(atual.split()).encode()).hexdigest() == "73ae65d0c9a436e0d292ee1d0fef0000e149aa931ff1a4239a5664f5ecef5f55"
+        novo = modelo_padrao() if igual else ligar_campos(atual)
+        if novo != atual:
+            Setting.put("contract_template_anterior", atual)
+            Setting.put("contract_template", novo)
+        Setting.put("contrato_campos_v2", "1")
     if Setting.get("wa_message_template") is None:
         Setting.put("wa_message_template", MSG_PADRAO)
     if not Setting.get("capacidade_7"):  # corrige uma vez o número inicial, se já estava salvo no painel
@@ -602,7 +646,18 @@ def texto_contrato(b):
              pagamento="", pagamento_info=parc)
     for k in ("locador_cpf", "pix_chave", "wifi_nome", "wifi_senha", "portaria_senha"):
         v[k] = v[k] or "-"
+    v["pix"] = v["pix_chave"] + (f", em nome de {c['pix_nome']}" if c["pix_nome"] and c["pix_chave"] else "")
+    v["pix_nome"] = c["pix_nome"] or c["locador_nome"]
     return re.sub(r"\{(\w+)\}", lambda m: str(v[m[1]]) if m[1] in v else m[0], Setting.get("contract_template") or "")
+
+
+def desfazer_assinatura(b):
+    """Guarda o contrato assinado no histórico e libera uma nova assinatura."""
+    hist = json.loads(b.signed_history or "[]")
+    hist.append({"texto": b.signed_text, "assinatura": b.signature, "ip": b.signed_ip,
+                 "quando": b.signed_at.isoformat() if b.signed_at else None})
+    b.signed_history = json.dumps(hist, ensure_ascii=False)
+    b.signature = b.signed_text = b.signed_at = b.signed_ip = None
 
 
 def montar_pdf(titulo, corpo, b=None, assinado=True):
@@ -1011,7 +1066,7 @@ def salvar_reserva(d):
     b = velha or Booking(token=secrets.token_urlsafe(18), source="direto")
     if velha and b.signature and (b.check_in, b.check_out, b.price_total, b.guest_id) != (ci, co, valor, g.id):
         # mudou o combinado: o contrato precisa de nova assinatura
-        b.signature = b.signed_text = b.signed_at = b.signed_ip = None
+        desfazer_assinatura(b)
     b.guest_id, b.check_in, b.check_out, b.price_total, b.status = g.id, ci, co, valor, status
     b.payment_method, b.note = s_(d, "forma", 30) or "PIX", s_(d, "obs", 2000)
     b.people = int(num(d.get("pessoas"))) or None
@@ -1037,6 +1092,10 @@ def api_salvar(col):
         novo = achar(Guest, d)
         novo.name, novo.phone, novo.email, novo.cpf = s_(d, "nome", 120), s_(d, "telefone", 50), s_(d, "email", 120), s_(d, "cpf", 20)
         novo.rg, novo.address, novo.companions, novo.note = s_(d, "rg", 30), s_(d, "endereco", 255), s_(d, "acompanhantes", 1500), s_(d, "obs", 2000)
+    elif col == "reassinar":
+        novo = db.get_or_404(Booking, int(num(d.get("id"))))
+        if novo.signature:
+            desfazer_assinatura(novo)
     elif col == "divulgacao":
         novo = db.get_or_404(Guest, int(num(d.get("id"))))
         if "enviado" in d:
